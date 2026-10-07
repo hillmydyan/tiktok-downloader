@@ -1,0 +1,26 @@
+# Environments
+venv/
+env/
+.env
+
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# PyInstaller
+build/
+dist/
+*.spec
+
+# IDEs
+.idea/
+.vscode/
+
+# Logs and Databases
+logs/
+*.log
+*.sqlite3
+
+# Template files
+template_download.xlsx
