@@ -16,6 +16,7 @@ from app.core.batch_manager import BatchManager
 from app.database.database import SessionLocal, init_db
 from app.database.models import Batch, DownloadItem
 from app.config import settings
+from app.ui.svg_icons import get_svg_icon, get_svg_pixmap
 
 class ApiTestWorker(QThread):
     result_signal = Signal(bool, str)
@@ -116,10 +117,12 @@ class SettingsDialog(QDialog):
 
         # Action Buttons
         btn_layout = QHBoxLayout()
-        self.btn_test = QPushButton("🔍 Test Koneksi")
+        self.btn_test = QPushButton("Test Koneksi")
+        self.btn_test.setIcon(get_svg_icon("search", 14, "#ffffff"))
         self.btn_test.clicked.connect(self.test_connection)
         
-        self.btn_save = QPushButton("💾 Simpan")
+        self.btn_save = QPushButton("Simpan")
+        self.btn_save.setIcon(get_svg_icon("save", 14, "#ffffff"))
         self.btn_save.setObjectName("primaryBtn")
         self.btn_save.clicked.connect(self.save_key)
 
@@ -143,12 +146,12 @@ class SettingsDialog(QDialog):
     def test_connection(self):
         key = self.input_key.text().strip()
         if not key:
-            self.lbl_status.setText("⚠️ Masukkan API Key terlebih dahulu.")
+            self.lbl_status.setText("Masukkan API Key terlebih dahulu.")
             self.lbl_status.setStyleSheet("color: #f87171;")
             return
 
         self.btn_test.setEnabled(False)
-        self.lbl_status.setText("⏳ Menguji koneksi ke Google Gemini...")
+        self.lbl_status.setText("Menguji koneksi ke Google Gemini...")
         self.lbl_status.setStyleSheet("color: #fbbf24;")
 
         self.test_worker = ApiTestWorker(key)
@@ -158,10 +161,10 @@ class SettingsDialog(QDialog):
     def on_test_result(self, ok: bool, msg: str):
         self.btn_test.setEnabled(True)
         if ok:
-            self.lbl_status.setText(f"✅ {msg}")
+            self.lbl_status.setText(msg)
             self.lbl_status.setStyleSheet("color: #34d399; font-weight: bold;")
         else:
-            self.lbl_status.setText(f"❌ {msg}")
+            self.lbl_status.setText(msg)
             self.lbl_status.setStyleSheet("color: #f87171; font-weight: bold;")
 
     def save_key(self):
@@ -322,7 +325,8 @@ class MainWindow(QMainWindow):
         sb_layout.setContentsMargins(10, 5, 10, 5)
         self.home_api_badge = QLabel("API Gemini: ...")
         self.home_api_badge.setStyleSheet("font-size: 11px; font-weight: bold; border: none;")
-        btn_settings = QPushButton("⚙️ Pengaturan API")
+        btn_settings = QPushButton("Pengaturan API")
+        btn_settings.setIcon(get_svg_icon("settings", 14, "#94a3b8"))
         btn_settings.setStyleSheet("background-color: #0f172a; font-size: 11px; padding: 6px 12px; border: 1px solid #334155;")
         btn_settings.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_settings.clicked.connect(self.open_settings)
@@ -369,8 +373,9 @@ class MainWindow(QMainWindow):
         tiktok_box = QVBoxLayout(card_tiktok)
         tiktok_box.setSpacing(15)
         
-        icon_tiktok = QLabel("🎵")
-        icon_tiktok.setStyleSheet("font-size: 42px; border: none;")
+        icon_tiktok = QLabel()
+        icon_tiktok.setPixmap(get_svg_pixmap("tiktok", 48, "#38bdf8"))
+        icon_tiktok.setStyleSheet("border: none; padding: 4px;")
         icon_tiktok.setAlignment(Qt.AlignmentFlag.AlignCenter)
         
         lbl_tt_title = QLabel("TIKTOK DOWNLOADER")
@@ -385,7 +390,8 @@ class MainWindow(QMainWindow):
         )
         lbl_tt_desc.setStyleSheet("color: #cbd5e1; font-size: 12px; line-height: 1.6; border: none;")
         
-        btn_choose_tiktok = QPushButton("Buka TikTok Downloader ➔")
+        btn_choose_tiktok = QPushButton("Buka TikTok Downloader")
+        btn_choose_tiktok.setIcon(get_svg_icon("arrow_right", 16, "#ffffff"))
         btn_choose_tiktok.setStyleSheet("""
             QPushButton {
                 background-color: #0284c7;
@@ -426,8 +432,9 @@ class MainWindow(QMainWindow):
         shopee_box = QVBoxLayout(card_shopee)
         shopee_box.setSpacing(15)
 
-        icon_shopee = QLabel("🛍️")
-        icon_shopee.setStyleSheet("font-size: 42px; border: none;")
+        icon_shopee = QLabel()
+        icon_shopee.setPixmap(get_svg_pixmap("shopee", 48, "#f97316"))
+        icon_shopee.setStyleSheet("border: none; padding: 4px;")
         icon_shopee.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         lbl_sp_title = QLabel("SHOPEE VIDEO DOWNLOADER")
@@ -442,7 +449,8 @@ class MainWindow(QMainWindow):
         )
         lbl_sp_desc.setStyleSheet("color: #cbd5e1; font-size: 12px; line-height: 1.6; border: none;")
 
-        btn_choose_shopee = QPushButton("Buka Shopee Downloader ➔")
+        btn_choose_shopee = QPushButton("Buka Shopee Downloader")
+        btn_choose_shopee.setIcon(get_svg_icon("arrow_right", 16, "#ffffff"))
         btn_choose_shopee.setStyleSheet("""
             QPushButton {
                 background-color: #ea580c;
@@ -484,7 +492,8 @@ class MainWindow(QMainWindow):
         header_layout = QHBoxLayout()
         
         # Back Button
-        btn_back = QPushButton("⬅️ Ganti Platform")
+        btn_back = QPushButton("Ganti Platform")
+        btn_back.setIcon(get_svg_icon("arrow_left", 14, "#f8fafc"))
         btn_back.setStyleSheet("""
             QPushButton {
                 background-color: #1e293b;
@@ -506,11 +515,19 @@ class MainWindow(QMainWindow):
 
         # Workspace Title
         title_layout = QVBoxLayout()
+        title_row = QHBoxLayout()
+        title_row.setSpacing(10)
+        self.ws_icon_label = QLabel()
+        self.ws_icon_label.setStyleSheet("border: none;")
         self.ws_title = QLabel("KURMA DOWNLOADER")
         self.ws_title.setStyleSheet("font-size: 22px; font-weight: bold; color: #ffffff;")
+        title_row.addWidget(self.ws_icon_label)
+        title_row.addWidget(self.ws_title)
+        title_row.addStretch()
+
         self.ws_subtitle = QLabel("Unduh video, ekstrak sound audio, & transkripsi otomatis.")
         self.ws_subtitle.setStyleSheet("color: #94a3b8; font-size: 11px;")
-        title_layout.addWidget(self.ws_title)
+        title_layout.addLayout(title_row)
         title_layout.addWidget(self.ws_subtitle)
         header_layout.addLayout(title_layout)
         header_layout.addStretch()
@@ -522,7 +539,8 @@ class MainWindow(QMainWindow):
         sb_layout.setContentsMargins(10, 5, 10, 5)
         self.api_badge = QLabel("API Gemini: ...")
         self.api_badge.setStyleSheet("font-size: 11px; font-weight: bold; border: none;")
-        btn_open_settings = QPushButton("⚙️ Pengaturan API")
+        btn_open_settings = QPushButton("Pengaturan API")
+        btn_open_settings.setIcon(get_svg_icon("settings", 14, "#94a3b8"))
         btn_open_settings.setStyleSheet("background-color: #0f172a; font-size: 11px; padding: 6px 12px; border: 1px solid #334155;")
         btn_open_settings.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_open_settings.clicked.connect(self.open_settings)
@@ -539,9 +557,12 @@ class MainWindow(QMainWindow):
         mode_layout.setContentsMargins(20, 16, 20, 12)
         mode_layout.setSpacing(25)
 
-        self.radio_video = QRadioButton("🎬 Video Saja (.mp4)")
-        self.radio_audio = QRadioButton("🎵 Sound Saja (.mp3)")
-        self.radio_complete = QRadioButton("📝 Lengkap (Video + Sound + Transkrip)")
+        self.radio_video = QRadioButton("Video Saja (.mp4)")
+        self.radio_video.setIcon(get_svg_icon("video", 16, "#94a3b8"))
+        self.radio_audio = QRadioButton("Sound Saja (.mp3)")
+        self.radio_audio.setIcon(get_svg_icon("music", 16, "#94a3b8"))
+        self.radio_complete = QRadioButton("Lengkap (Video + Sound + Transkrip)")
+        self.radio_complete.setIcon(get_svg_icon("document", 16, "#38bdf8"))
 
         saved_mode = SettingsService.get_download_mode()
         if saved_mode == "VIDEO":
@@ -692,7 +713,8 @@ class MainWindow(QMainWindow):
         self.preview_title = QLabel("PREVIEW TRANSKRIP TERAKHIR")
         self.preview_title.setStyleSheet("font-weight: bold; color: #38bdf8; font-size: 11px;")
         
-        self.btn_copy_transcript = QPushButton("📋 Salin Teks")
+        self.btn_copy_transcript = QPushButton("Salin Teks")
+        self.btn_copy_transcript.setIcon(get_svg_icon("copy", 14, "#ffffff"))
         self.btn_copy_transcript.setStyleSheet("background-color: #0284c7; color: #ffffff; padding: 4px 10px; font-size: 11px; border-radius: 4px;")
         self.btn_copy_transcript.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_copy_transcript.clicked.connect(self.copy_transcript_to_clipboard)
@@ -723,7 +745,8 @@ class MainWindow(QMainWindow):
         self.transcript_preview.clear()
 
         if platform == "TIKTOK":
-            self.ws_title.setText("🎵 KURMA TIKTOK DOWNLOADER")
+            self.ws_icon_label.setPixmap(get_svg_pixmap("tiktok", 24, "#38bdf8"))
+            self.ws_title.setText("KURMA TIKTOK DOWNLOADER")
             self.ws_title.setStyleSheet("font-size: 22px; font-weight: bold; color: #38bdf8;")
             self.ws_subtitle.setText("Unduh video TikTok tanpa watermark, audio musik MP3, & transkripsi copywriting.")
             self.single_group.setTitle("INPUT LINK TIKTOK")
@@ -752,7 +775,8 @@ class MainWindow(QMainWindow):
             self.log("SISTEM", "Beralih ke mode TikTok Downloader.")
 
         elif platform == "SHOPEE":
-            self.ws_title.setText("🛍️ KURMA SHOPEE VIDEO DOWNLOADER")
+            self.ws_icon_label.setPixmap(get_svg_pixmap("shopee", 24, "#f97316"))
+            self.ws_title.setText("KURMA SHOPEE VIDEO DOWNLOADER")
             self.ws_title.setStyleSheet("font-size: 22px; font-weight: bold; color: #f97316;")
             self.ws_subtitle.setText("Unduh video Shopee asli, ekstrak audio voiceover, & transkripsi copywriting.")
             self.single_group.setTitle("INPUT LINK SHOPEE VIDEO")
@@ -787,7 +811,7 @@ class MainWindow(QMainWindow):
 
     def update_api_status(self):
         key = SettingsService.get_gemini_api_key()
-        text = "API Gemini: ✅ Aktif" if key else "API Gemini: ⚠️ Belum Diatur"
+        text = "API Gemini: Aktif" if key else "API Gemini: Belum Diatur"
         color = "#34d399" if key else "#fbbf24"
         style = f"color: {color}; font-weight: bold; font-size: 11px;"
         
@@ -840,8 +864,13 @@ class MainWindow(QMainWindow):
             
         clipboard = QApplication.clipboard()
         clipboard.setText(text)
-        self.btn_copy_transcript.setText("✅ Tersalin!")
-        QTimer.singleShot(2000, lambda: self.btn_copy_transcript.setText("📋 Salin Teks"))
+        self.btn_copy_transcript.setText("Tersalin!")
+        self.btn_copy_transcript.setIcon(get_svg_icon("check", 14, "#ffffff"))
+        QTimer.singleShot(2000, self._reset_copy_transcript_button)
+
+    def _reset_copy_transcript_button(self):
+        self.btn_copy_transcript.setText("Salin Teks")
+        self.btn_copy_transcript.setIcon(get_svg_icon("copy", 14, "#ffffff"))
 
     def start_download(self):
         mode = self.get_selected_mode()
@@ -932,7 +961,7 @@ class MainWindow(QMainWindow):
                 preview_header = f"=== [{self.active_platform} Item #{row}] {title} ===\n\n"
                 self.transcript_preview.setPlainText(preview_header + transcript)
             elif err_msg and "Transkrip" in err_msg:
-                self.transcript_preview.setPlainText(f"⚠️ [Item #{row}] Transkrip tidak tersedia:\n{err_msg}")
+                self.transcript_preview.setPlainText(f"[Item #{row}] Transkrip tidak tersedia:\n{err_msg}")
         elif event_type == "failed":
             err = data.get("error_message", "Gagal")
             self.log("GAGAL", f"Item #{row}: {err}")

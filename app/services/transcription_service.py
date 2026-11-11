@@ -71,7 +71,7 @@ class TranscriptionService:
 
         key = api_key or SettingsService.get_gemini_api_key()
         if not key:
-            raise ValueError("API Key Gemini belum disetel. Buka menu '⚙️ Pengaturan API' untuk memasukkan API Key.")
+            raise ValueError("API Key Gemini belum disetel. Buka menu 'Pengaturan API' untuk memasukkan API Key.")
 
         logger.info(f"Memulai transkripsi audio: {audio_path.name}")
         
@@ -132,7 +132,7 @@ class TranscriptionService:
                     
                     if response.status_code == 429:
                         logger.error("Batas kuota Gemini API tercapai (Error 429).")
-                        raise ValueError("Batas kuota Gemini API tercapai (Error 429). Silakan ganti API Key di menu '⚙️ Pengaturan API'.")
+                        raise ValueError("Batas kuota Gemini API tercapai (Error 429). Silakan ganti API Key di menu 'Pengaturan API'.")
                     elif response.status_code in [400, 403]:
                         error_msg = response.json().get("error", {}).get("message", "API Key tidak valid")
                         logger.error(f"Gemini API error ({response.status_code}): {error_msg}")
