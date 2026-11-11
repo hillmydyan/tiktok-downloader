@@ -26,11 +26,15 @@ def init_db():
         if "download_mode" not in batch_cols:
             cursor.execute("ALTER TABLE batches ADD COLUMN download_mode VARCHAR DEFAULT 'COMPLETE'")
             logger.info("Migrasi DB: Kolom 'download_mode' berhasil ditambahkan ke tabel batches.")
+        if "platform" not in batch_cols:
+            cursor.execute("ALTER TABLE batches ADD COLUMN platform VARCHAR DEFAULT 'TIKTOK'")
+            logger.info("Migrasi DB: Kolom 'platform' berhasil ditambahkan ke tabel batches.")
 
         # Cek kolom di download_items
         cursor.execute("PRAGMA table_info(download_items)")
         item_cols = [r[1] for r in cursor.fetchall()]
         new_item_cols = {
+            "platform": "VARCHAR DEFAULT 'TIKTOK'",
             "video_title": "VARCHAR",
             "video_path": "VARCHAR",
             "audio_path": "VARCHAR",

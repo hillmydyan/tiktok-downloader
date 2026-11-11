@@ -3,7 +3,7 @@ from pathlib import Path
 from datetime import datetime
 from app.database.database import SessionLocal
 from app.database.models import DownloadItem, Batch
-from app.services.video_resolver import VideoResolver
+from app.services.media_resolver import MediaResolver
 from app.services.download_service import DownloadService
 from app.services.transcription_service import TranscriptionService
 from app.utils.validators import FileValidator
@@ -78,8 +78,9 @@ class QueueManager:
             db.commit()
             self._notify_callback(item, "resolving")
             
-            # 1. Resolve TikTok URL
-            resolved = await VideoResolver.resolve_full(item.source_url)
+            # 1. Resolve Media URL (TikTok atau Shopee)
+            resolved = await MediaResolver.resolve_full(item.source_url, platform=item.platform)
+            item.platform = resolved.get("platform", item.platform or "TIKTOK")
             item.video_title = resolved.get("title", "")
             video_url = resolved.get("video_url")
             music_url = resolved.get("music_url")

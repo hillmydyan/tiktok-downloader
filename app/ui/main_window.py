@@ -4,10 +4,10 @@ from pathlib import Path
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, 
     QFileDialog, QMessageBox, QProgressBar, QLineEdit, QFrame, QGroupBox, QPlainTextEdit, 
-    QGridLayout, QRadioButton, QButtonGroup, QDialog, QCheckBox
+    QGridLayout, QRadioButton, QButtonGroup, QDialog, QCheckBox, QStackedWidget
 )
 from PySide6.QtCore import Qt, QThread, Signal, QTimer
-from PySide6.QtGui import QFont, QIcon, QColor
+from PySide6.QtGui import QFont, QIcon, QColor, QCursor
 
 from app.services.excel_service import ExcelService
 from app.services.settings_service import SettingsService
@@ -85,7 +85,7 @@ class SettingsDialog(QDialog):
         layout.addWidget(title)
 
         desc = QLabel(
-            "API Key digunakan untuk transkrip audio ke teks secara otomatis.\n"
+            "API Key digunakan untuk transkrip audio ke teks otomatis (TikTok & Shopee Video).\n"
             "Dapatkan API Key gratis di: https://aistudio.google.com/"
         )
         desc.setStyleSheet("color: #94a3b8; font-size: 12px; line-height: 1.4;")
@@ -199,11 +199,16 @@ class BatchWorker(QThread):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Kurma TikTok Downloader - Audio & Transkrip")
-        self.resize(960, 800)
+        self.setWindowTitle("Kurma Video Downloader - TikTok & Shopee Video")
+        self.resize(980, 820)
         
         # Inisialisasi migrasi database
         init_db()
+
+        self.active_platform = "TIKTOK"
+        self.current_batch = None
+        self.worker = None
+        self.excel_path = None
 
         # Apply Global Style (Dark Theme)
         self.setStyleSheet("""
@@ -247,20 +252,6 @@ class MainWindow(QMainWindow):
             QPushButton:hover {
                 background-color: #475569;
             }
-            QPushButton#primaryButton {
-                background-color: #0284c7;
-                font-size: 15px;
-                padding: 12px;
-                border-radius: 6px;
-            }
-            QPushButton#primaryButton:hover {
-                background-color: #0369a1;
-            }
-            QPushButton#primaryButton:disabled {
-                background-color: #0f172a;
-                color: #64748b;
-                border: 1px solid #334155;
-            }
             QRadioButton {
                 color: #f1f5f9;
                 font-size: 13px;
@@ -287,49 +278,265 @@ class MainWindow(QMainWindow):
             }
         """)
 
-        central_widget = QWidget()
-        self.setCentralWidget(central_widget)
-        main_layout = QVBoxLayout(central_widget)
-        main_layout.setContentsMargins(25, 20, 25, 20)
-        main_layout.setSpacing(14)
+        # Central Stacked Widget
+        self.stacked_widget = QStackedWidget()
+        self.setCentralWidget(self.stacked_widget)
 
-        # Header Section
+        # Build Page 0: Home Platform Selection
+        self.page_home = self._create_home_page()
+        self.stacked_widget.addWidget(self.page_home)
+
+        # Build Page 1: Workspace Downloader
+        self.page_workspace = self._create_workspace_page()
+        self.stacked_widget.addWidget(self.page_workspace)
+
+        # Set default page to Home
+        self.stacked_widget.setCurrentIndex(0)
+        self.update_api_status()
+
+    # =========================================================================
+    # PAGE 0: HOME SELECTION SCREEN
+    # =========================================================================
+    def _create_home_page(self) -> QWidget:
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        layout.setContentsMargins(40, 30, 40, 40)
+        layout.setSpacing(25)
+
+        # Top Header Home
         header_layout = QHBoxLayout()
+        title_box = QVBoxLayout()
+        title = QLabel("KURMA VIDEO DOWNLOADER")
+        title.setStyleSheet("font-size: 26px; font-weight: bold; color: #ffffff; letter-spacing: 1px;")
+        subtitle = QLabel("Unduh Video No-Watermark, Ekstrak Audio MP3, & Transkrip Teks AI untuk Copywriting.")
+        subtitle.setStyleSheet("color: #94a3b8; font-size: 13px;")
+        title_box.addWidget(title)
+        title_box.addWidget(subtitle)
+        header_layout.addLayout(title_box)
+        header_layout.addStretch()
+
+        # Settings Box in Home
+        settings_box = QFrame()
+        settings_box.setStyleSheet("background-color: #1e293b; border-radius: 8px; border: 1px solid #334155; padding: 6px;")
+        sb_layout = QHBoxLayout(settings_box)
+        sb_layout.setContentsMargins(10, 5, 10, 5)
+        self.home_api_badge = QLabel("API Gemini: ...")
+        self.home_api_badge.setStyleSheet("font-size: 11px; font-weight: bold; border: none;")
+        btn_settings = QPushButton("⚙️ Pengaturan API")
+        btn_settings.setStyleSheet("background-color: #0f172a; font-size: 11px; padding: 6px 12px; border: 1px solid #334155;")
+        btn_settings.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_settings.clicked.connect(self.open_settings)
+        sb_layout.addWidget(self.home_api_badge)
+        sb_layout.addSpacing(10)
+        sb_layout.addWidget(btn_settings)
+        header_layout.addWidget(settings_box)
+
+        layout.addLayout(header_layout)
+        layout.addSpacing(20)
+
+        # Center Call to Action
+        cta_layout = QVBoxLayout()
+        cta_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lbl_pilih = QLabel("PILIH PLATFORM TARGET")
+        lbl_pilih.setStyleSheet("font-size: 18px; font-weight: bold; color: #38bdf8; text-align: center;")
+        lbl_pilih.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lbl_desc = QLabel("Silakan pilih media yang ingin Anda proses hari ini:")
+        lbl_desc.setStyleSheet("color: #94a3b8; font-size: 13px;")
+        lbl_desc.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        cta_layout.addWidget(lbl_pilih)
+        cta_layout.addWidget(lbl_desc)
+        layout.addLayout(cta_layout)
+
+        # Platform Cards Layout
+        cards_layout = QHBoxLayout()
+        cards_layout.setSpacing(30)
+        cards_layout.setContentsMargins(20, 10, 20, 20)
+
+        # Card 1: TikTok
+        card_tiktok = QFrame()
+        card_tiktok.setStyleSheet("""
+            QFrame {
+                background-color: #1e293b;
+                border: 2px solid #0284c7;
+                border-radius: 12px;
+                padding: 20px;
+            }
+            QFrame:hover {
+                background-color: #24344d;
+                border: 2px solid #38bdf8;
+            }
+        """)
+        tiktok_box = QVBoxLayout(card_tiktok)
+        tiktok_box.setSpacing(15)
+        
+        icon_tiktok = QLabel("🎵")
+        icon_tiktok.setStyleSheet("font-size: 42px; border: none;")
+        icon_tiktok.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        
+        lbl_tt_title = QLabel("TIKTOK DOWNLOADER")
+        lbl_tt_title.setStyleSheet("font-size: 20px; font-weight: bold; color: #ffffff; border: none;")
+        lbl_tt_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        lbl_tt_desc = QLabel(
+            "• Unduh Video Bebas Watermark (.mp4)\n"
+            "• Ekstrak Sound/Musik Audio (.mp3)\n"
+            "• Transkrip AI Lengkap untuk Copywriting\n"
+            "• Support Link tiktok.com & vt.tiktok.com"
+        )
+        lbl_tt_desc.setStyleSheet("color: #cbd5e1; font-size: 12px; line-height: 1.6; border: none;")
+        
+        btn_choose_tiktok = QPushButton("Buka TikTok Downloader ➔")
+        btn_choose_tiktok.setStyleSheet("""
+            QPushButton {
+                background-color: #0284c7;
+                color: #ffffff;
+                font-size: 14px;
+                padding: 12px;
+                border-radius: 6px;
+                font-weight: bold;
+            }
+            QPushButton:hover {
+                background-color: #0369a1;
+            }
+        """)
+        btn_choose_tiktok.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_choose_tiktok.clicked.connect(lambda: self.select_platform("TIKTOK"))
+
+        tiktok_box.addWidget(icon_tiktok)
+        tiktok_box.addWidget(lbl_tt_title)
+        tiktok_box.addWidget(lbl_tt_desc)
+        tiktok_box.addStretch()
+        tiktok_box.addWidget(btn_choose_tiktok)
+        cards_layout.addWidget(card_tiktok)
+
+        # Card 2: Shopee Video
+        card_shopee = QFrame()
+        card_shopee.setStyleSheet("""
+            QFrame {
+                background-color: #1e293b;
+                border: 2px solid #ea580c;
+                border-radius: 12px;
+                padding: 20px;
+            }
+            QFrame:hover {
+                background-color: #3b2820;
+                border: 2px solid #f97316;
+            }
+        """)
+        shopee_box = QVBoxLayout(card_shopee)
+        shopee_box.setSpacing(15)
+
+        icon_shopee = QLabel("🛍️")
+        icon_shopee.setStyleSheet("font-size: 42px; border: none;")
+        icon_shopee.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        lbl_sp_title = QLabel("SHOPEE VIDEO DOWNLOADER")
+        lbl_sp_title.setStyleSheet("font-size: 20px; font-weight: bold; color: #ffffff; border: none;")
+        lbl_sp_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        lbl_sp_desc = QLabel(
+            "• Unduh Video Asli Shopee (.mp4)\n"
+            "• Ekstrak Audio / Voiceover (.mp3)\n"
+            "• Transkrip AI Lengkap untuk Copywriting\n"
+            "• Support Link id.shp.ee & sv.shopee.co.id"
+        )
+        lbl_sp_desc.setStyleSheet("color: #cbd5e1; font-size: 12px; line-height: 1.6; border: none;")
+
+        btn_choose_shopee = QPushButton("Buka Shopee Downloader ➔")
+        btn_choose_shopee.setStyleSheet("""
+            QPushButton {
+                background-color: #ea580c;
+                color: #ffffff;
+                font-size: 14px;
+                padding: 12px;
+                border-radius: 6px;
+                font-weight: bold;
+            }
+            QPushButton:hover {
+                background-color: #c2410c;
+            }
+        """)
+        btn_choose_shopee.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_choose_shopee.clicked.connect(lambda: self.select_platform("SHOPEE"))
+
+        shopee_box.addWidget(icon_shopee)
+        shopee_box.addWidget(lbl_sp_title)
+        shopee_box.addWidget(lbl_sp_desc)
+        shopee_box.addStretch()
+        shopee_box.addWidget(btn_choose_shopee)
+        cards_layout.addWidget(card_shopee)
+
+        layout.addLayout(cards_layout)
+        layout.addStretch()
+
+        return widget
+
+    # =========================================================================
+    # PAGE 1: WORKSPACE DOWNLOADER
+    # =========================================================================
+    def _create_workspace_page(self) -> QWidget:
+        widget = QWidget()
+        main_layout = QVBoxLayout(widget)
+        main_layout.setContentsMargins(25, 18, 25, 18)
+        main_layout.setSpacing(12)
+
+        # Header Section Workspace
+        header_layout = QHBoxLayout()
+        
+        # Back Button
+        btn_back = QPushButton("⬅️ Ganti Platform")
+        btn_back.setStyleSheet("""
+            QPushButton {
+                background-color: #1e293b;
+                border: 1px solid #475569;
+                color: #f8fafc;
+                padding: 8px 14px;
+                font-size: 12px;
+                border-radius: 6px;
+            }
+            QPushButton:hover {
+                background-color: #334155;
+                border-color: #94a3b8;
+            }
+        """)
+        btn_back.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_back.clicked.connect(self.go_to_home)
+        header_layout.addWidget(btn_back)
+        header_layout.addSpacing(15)
+
+        # Workspace Title
         title_layout = QVBoxLayout()
-        title_label = QLabel("kurma tiktok downloader")
-        title_label.setStyleSheet("font-size: 24px; font-weight: bold; color: #ffffff;")
-        subtitle_label = QLabel("Unduh video tanpa watermark, ekstrak audio MP3, & transkrip otomatis untuk copywriting.")
-        subtitle_label.setStyleSheet("color: #94a3b8; font-size: 12px;")
-        title_layout.addWidget(title_label)
-        title_layout.addWidget(subtitle_label)
+        self.ws_title = QLabel("KURMA DOWNLOADER")
+        self.ws_title.setStyleSheet("font-size: 22px; font-weight: bold; color: #ffffff;")
+        self.ws_subtitle = QLabel("Unduh video, ekstrak sound audio, & transkripsi otomatis.")
+        self.ws_subtitle.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        title_layout.addWidget(self.ws_title)
+        title_layout.addWidget(self.ws_subtitle)
         header_layout.addLayout(title_layout)
         header_layout.addStretch()
 
-        # API Key Status & Settings Button
+        # Settings Box Workspace
         settings_box = QFrame()
         settings_box.setStyleSheet("background-color: #1e293b; border-radius: 8px; border: 1px solid #334155; padding: 6px;")
-        settings_box_layout = QHBoxLayout(settings_box)
-        settings_box_layout.setContentsMargins(10, 5, 10, 5)
-        
+        sb_layout = QHBoxLayout(settings_box)
+        sb_layout.setContentsMargins(10, 5, 10, 5)
         self.api_badge = QLabel("API Gemini: ...")
         self.api_badge.setStyleSheet("font-size: 11px; font-weight: bold; border: none;")
-        
         btn_open_settings = QPushButton("⚙️ Pengaturan API")
         btn_open_settings.setStyleSheet("background-color: #0f172a; font-size: 11px; padding: 6px 12px; border: 1px solid #334155;")
         btn_open_settings.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_open_settings.clicked.connect(self.open_settings)
-        
-        settings_box_layout.addWidget(self.api_badge)
-        settings_box_layout.addSpacing(10)
-        settings_box_layout.addWidget(btn_open_settings)
-        
+        sb_layout.addWidget(self.api_badge)
+        sb_layout.addSpacing(10)
+        sb_layout.addWidget(btn_open_settings)
         header_layout.addWidget(settings_box)
+
         main_layout.addLayout(header_layout)
 
         # Mode Selection Group
         mode_group = QGroupBox("PILIHAN MODE DOWNLOAD")
         mode_layout = QHBoxLayout(mode_group)
-        mode_layout.setContentsMargins(20, 18, 20, 14)
+        mode_layout.setContentsMargins(20, 16, 20, 12)
         mode_layout.setSpacing(25)
 
         self.radio_video = QRadioButton("🎬 Video Saja (.mp4)")
@@ -354,12 +561,12 @@ class MainWindow(QMainWindow):
         input_layout = QHBoxLayout()
         
         # Single Link
-        single_group = QGroupBox("INPUT LINK TIKTOK")
-        single_layout = QVBoxLayout(single_group)
-        single_layout.setContentsMargins(15, 20, 15, 12)
+        self.single_group = QGroupBox("INPUT LINK")
+        single_layout = QVBoxLayout(self.single_group)
+        single_layout.setContentsMargins(15, 18, 15, 10)
         single_input_layout = QHBoxLayout()
         self.single_url_input = QLineEdit()
-        self.single_url_input.setPlaceholderText("https://www.tiktok.com/@username/video/...")
+        self.single_url_input.setPlaceholderText("Masukkan link...")
         
         btn_paste = QPushButton("Paste")
         btn_paste.clicked.connect(self.paste_link)
@@ -367,17 +574,17 @@ class MainWindow(QMainWindow):
         single_input_layout.addWidget(self.single_url_input)
         single_input_layout.addWidget(btn_paste)
         
-        single_help = QLabel("Masukkan tautan VT yang valid lalu tekan Start Download.")
-        single_help.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self.single_help = QLabel("Masukkan tautan yang valid lalu tekan Start Download.")
+        self.single_help.setStyleSheet("color: #94a3b8; font-size: 11px;")
         
         single_layout.addLayout(single_input_layout)
-        single_layout.addWidget(single_help)
-        input_layout.addWidget(single_group)
+        single_layout.addWidget(self.single_help)
+        input_layout.addWidget(self.single_group)
 
         # Bulk Excel
         bulk_group = QGroupBox("IMPORT EXCEL")
         bulk_layout = QVBoxLayout(bulk_group)
-        bulk_layout.setContentsMargins(15, 20, 15, 12)
+        bulk_layout.setContentsMargins(15, 18, 15, 10)
         bulk_input_layout = QHBoxLayout()
         
         self.bulk_path_input = QLineEdit()
@@ -407,6 +614,24 @@ class MainWindow(QMainWindow):
         # Start Button
         self.btn_start = QPushButton("START DOWNLOAD")
         self.btn_start.setObjectName("primaryButton")
+        self.btn_start.setStyleSheet("""
+            QPushButton#primaryButton {
+                background-color: #0284c7;
+                color: #ffffff;
+                font-size: 15px;
+                padding: 11px;
+                border-radius: 6px;
+                font-weight: bold;
+            }
+            QPushButton#primaryButton:hover {
+                background-color: #0369a1;
+            }
+            QPushButton#primaryButton:disabled {
+                background-color: #0f172a;
+                color: #64748b;
+                border: 1px solid #334155;
+            }
+        """)
         self.btn_start.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_start.clicked.connect(self.start_download)
         main_layout.addWidget(self.btn_start)
@@ -464,15 +689,15 @@ class MainWindow(QMainWindow):
         # Right Column: Transcript Preview (for Copywriters)
         preview_container = QVBoxLayout()
         preview_header = QHBoxLayout()
-        preview_title = QLabel("PREVIEW TRANSKRIP TERAKHIR")
-        preview_title.setStyleSheet("font-weight: bold; color: #38bdf8; font-size: 11px;")
+        self.preview_title = QLabel("PREVIEW TRANSKRIP TERAKHIR")
+        self.preview_title.setStyleSheet("font-weight: bold; color: #38bdf8; font-size: 11px;")
         
         self.btn_copy_transcript = QPushButton("📋 Salin Teks")
         self.btn_copy_transcript.setStyleSheet("background-color: #0284c7; color: #ffffff; padding: 4px 10px; font-size: 11px; border-radius: 4px;")
         self.btn_copy_transcript.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_copy_transcript.clicked.connect(self.copy_transcript_to_clipboard)
         
-        preview_header.addWidget(preview_title)
+        preview_header.addWidget(self.preview_title)
         preview_header.addStretch()
         preview_header.addWidget(self.btn_copy_transcript)
         preview_container.addLayout(preview_header)
@@ -486,25 +711,90 @@ class MainWindow(QMainWindow):
 
         main_layout.addLayout(bottom_layout, stretch=1)
 
-        # Update API Badge on Startup
-        self.update_api_status()
+        return widget
 
-        self.log("SISTEM", "Kurma TikTok Downloader v2.0 siap.")
-        self.log("STATUS", f"Penyimpanan: {Path(settings.DOWNLOADS_DIR).resolve()}")
-        self.log("READY", "Silakan pilih mode download dan mulai.")
+    # =========================================================================
+    # PLATFORM SWITCHING & LOGIC
+    # =========================================================================
+    def select_platform(self, platform: str):
+        self.active_platform = platform
+        self.clear_excel()
+        self.single_url_input.clear()
+        self.transcript_preview.clear()
 
-        self.current_batch = None
-        self.worker = None
-        self.excel_path = None
+        if platform == "TIKTOK":
+            self.ws_title.setText("🎵 KURMA TIKTOK DOWNLOADER")
+            self.ws_title.setStyleSheet("font-size: 22px; font-weight: bold; color: #38bdf8;")
+            self.ws_subtitle.setText("Unduh video TikTok tanpa watermark, audio musik MP3, & transkripsi copywriting.")
+            self.single_group.setTitle("INPUT LINK TIKTOK")
+            self.single_url_input.setPlaceholderText("https://www.tiktok.com/@username/video/...")
+            self.single_help.setText("Masukkan link postingan TikTok (tiktok.com / vt.tiktok.com) lalu tekan Start Download.")
+            self.btn_start.setStyleSheet("""
+                QPushButton#primaryButton {
+                    background-color: #0284c7;
+                    color: #ffffff;
+                    font-size: 15px;
+                    padding: 11px;
+                    border-radius: 6px;
+                    font-weight: bold;
+                }
+                QPushButton#primaryButton:hover {
+                    background-color: #0369a1;
+                }
+                QPushButton#primaryButton:disabled {
+                    background-color: #0f172a;
+                    color: #64748b;
+                    border: 1px solid #334155;
+                }
+            """)
+            self.preview_title.setStyleSheet("font-weight: bold; color: #38bdf8; font-size: 11px;")
+            self.btn_copy_transcript.setStyleSheet("background-color: #0284c7; color: #ffffff; padding: 4px 10px; font-size: 11px; border-radius: 4px;")
+            self.log("SISTEM", "Beralih ke mode TikTok Downloader.")
+
+        elif platform == "SHOPEE":
+            self.ws_title.setText("🛍️ KURMA SHOPEE VIDEO DOWNLOADER")
+            self.ws_title.setStyleSheet("font-size: 22px; font-weight: bold; color: #f97316;")
+            self.ws_subtitle.setText("Unduh video Shopee asli, ekstrak audio voiceover, & transkripsi copywriting.")
+            self.single_group.setTitle("INPUT LINK SHOPEE VIDEO")
+            self.single_url_input.setPlaceholderText("https://id.shp.ee/... atau https://sv.shopee.co.id/share-video/...")
+            self.single_help.setText("Masukkan link Shopee Video (id.shp.ee / sv.shopee.co.id) lalu tekan Start Download.")
+            self.btn_start.setStyleSheet("""
+                QPushButton#primaryButton {
+                    background-color: #ea580c;
+                    color: #ffffff;
+                    font-size: 15px;
+                    padding: 11px;
+                    border-radius: 6px;
+                    font-weight: bold;
+                }
+                QPushButton#primaryButton:hover {
+                    background-color: #c2410c;
+                }
+                QPushButton#primaryButton:disabled {
+                    background-color: #0f172a;
+                    color: #64748b;
+                    border: 1px solid #334155;
+                }
+            """)
+            self.preview_title.setStyleSheet("font-weight: bold; color: #f97316; font-size: 11px;")
+            self.btn_copy_transcript.setStyleSheet("background-color: #ea580c; color: #ffffff; padding: 4px 10px; font-size: 11px; border-radius: 4px;")
+            self.log("SISTEM", "Beralih ke mode Shopee Video Downloader.")
+
+        self.stacked_widget.setCurrentIndex(1)
+
+    def go_to_home(self):
+        self.stacked_widget.setCurrentIndex(0)
 
     def update_api_status(self):
         key = SettingsService.get_gemini_api_key()
-        if key:
-            self.api_badge.setText("API Gemini: ✅ Aktif")
-            self.api_badge.setStyleSheet("color: #34d399; font-weight: bold; font-size: 11px;")
-        else:
-            self.api_badge.setText("API Gemini: ⚠️ Belum Diatur")
-            self.api_badge.setStyleSheet("color: #fbbf24; font-weight: bold; font-size: 11px;")
+        text = "API Gemini: ✅ Aktif" if key else "API Gemini: ⚠️ Belum Diatur"
+        color = "#34d399" if key else "#fbbf24"
+        style = f"color: {color}; font-weight: bold; font-size: 11px;"
+        
+        self.api_badge.setText(text)
+        self.api_badge.setStyleSheet(style)
+        self.home_api_badge.setText(text)
+        self.home_api_badge.setStyleSheet(style)
 
     def open_settings(self):
         dlg = SettingsDialog(self)
@@ -531,7 +821,7 @@ class MainWindow(QMainWindow):
         if file_name:
             self.excel_path = file_name
             self.bulk_path_input.setText(Path(file_name).name)
-            self.log("INFO", f"Excel dimuat: {file_name}")
+            self.log("INFO", f"Excel dimuat untuk {self.active_platform}: {file_name}")
             self.single_url_input.clear()
 
     def get_selected_mode(self) -> str:
@@ -579,11 +869,19 @@ class MainWindow(QMainWindow):
         
         try:
             if self.excel_path:
-                self.log("PROCESS", f"Membuat antrean dari file Excel: {Path(self.excel_path).name} (Mode: {mode})")
-                self.current_batch = manager.create_batch_from_excel(self.excel_path, download_mode=mode)
+                self.log("PROCESS", f"Membuat antrean Excel [{self.active_platform}]: {Path(self.excel_path).name} (Mode: {mode})")
+                self.current_batch = manager.create_batch_from_excel(
+                    self.excel_path, 
+                    download_mode=mode, 
+                    platform=self.active_platform
+                )
             elif url:
-                self.log("PROCESS", f"Membuat antrean dari tautan tunggal... (Mode: {mode})")
-                self.current_batch = manager.create_batch_from_single_url(url, download_mode=mode)
+                self.log("PROCESS", f"Membuat antrean single link [{self.active_platform}]... (Mode: {mode})")
+                self.current_batch = manager.create_batch_from_single_url(
+                    url, 
+                    download_mode=mode, 
+                    platform=self.active_platform
+                )
             else:
                 QMessageBox.warning(self, "Peringatan", "Harap masukkan URL atau pilih file Excel.")
                 return
@@ -595,7 +893,7 @@ class MainWindow(QMainWindow):
                 self.status_text.setText("Sedang memproses, mohon tunggu...")
                 self.btn_start.setEnabled(False)
                 
-                self.log("START", f"Memulai proses (Batch ID: {self.current_batch.id}, Mode: {mode})...")
+                self.log("START", f"Memulai proses (Batch ID: {self.current_batch.id}, Platform: {self.active_platform}, Mode: {mode})...")
                 
                 self.worker = BatchWorker(self.current_batch.id)
                 self.worker.item_signal.connect(self.on_item_event)
@@ -603,8 +901,8 @@ class MainWindow(QMainWindow):
                 self.worker.error_signal.connect(self.on_download_error)
                 self.worker.start()
             else:
-                self.log("ERROR", "Tidak ada link yang valid untuk diproses.")
-                QMessageBox.warning(self, "Peringatan", "Tidak ada URL valid untuk didownload.")
+                self.log("ERROR", f"Tidak ada link yang valid untuk platform {self.active_platform}.")
+                QMessageBox.warning(self, "Peringatan", f"Tidak ada URL {self.active_platform} yang valid untuk didownload.")
                 
         except Exception as e:
             self.log("ERROR", str(e))
@@ -617,7 +915,7 @@ class MainWindow(QMainWindow):
         short_title = (title[:40] + "...") if len(title) > 40 else title
         
         if event_type == "resolving":
-            self.log("RESOLVE", f"Item #{row}: Mengambil link video & audio...")
+            self.log("RESOLVE", f"Item #{row}: Mengambil link media & metadata...")
         elif event_type == "downloading":
             self.log("DOWNLOAD", f"Item #{row}: Mengunduh file media ({short_title})...")
         elif event_type == "transcribing":
@@ -631,7 +929,7 @@ class MainWindow(QMainWindow):
                 
             transcript = data.get("transcript", "")
             if transcript:
-                preview_header = f"=== [Item #{row}] {title} ===\n\n"
+                preview_header = f"=== [{self.active_platform} Item #{row}] {title} ===\n\n"
                 self.transcript_preview.setPlainText(preview_header + transcript)
             elif err_msg and "Transkrip" in err_msg:
                 self.transcript_preview.setPlainText(f"⚠️ [Item #{row}] Transkrip tidak tersedia:\n{err_msg}")

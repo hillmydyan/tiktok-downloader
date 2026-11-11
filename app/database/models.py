@@ -19,6 +19,7 @@ class Batch(Base):
     success_count = Column(Integer, default=0)
     failed_count = Column(Integer, default=0)
     zip_path = Column(String, nullable=True)
+    platform = Column(String, default="TIKTOK")
     download_mode = Column(String, default="COMPLETE")
     status = Column(String, default="IMPORTED")
     created_at = Column(DateTime, default=datetime.utcnow)
@@ -31,6 +32,7 @@ class DownloadItem(Base):
 
     id = Column(Integer, primary_key=True)
     batch_id = Column(Integer, ForeignKey('batches.id'))
+    platform = Column(String, default="TIKTOK")
     row_number = Column(Integer)
     source_url = Column(String)
     normalized_url = Column(String)

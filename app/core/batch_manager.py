@@ -19,9 +19,9 @@ class BatchManager:
         self.queue_manager = QueueManager(item_callback=item_callback)
         self._current_batch_id = None
         
-    def create_batch_from_excel(self, file_path: str, download_mode: str = "COMPLETE") -> Batch:
+    def create_batch_from_excel(self, file_path: str, download_mode: str = "COMPLETE", platform: str = "TIKTOK") -> Batch:
         db = SessionLocal()
-        items, summary = ExcelService.parse_and_validate(file_path)
+        items, summary = ExcelService.parse_and_validate(file_path, platform=platform)
         
         batch_code = f"batch_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
         
@@ -32,6 +32,7 @@ class BatchManager:
             valid_count=summary["valid"],
             duplicate_count=summary["duplicate"],
             invalid_count=summary["invalid"],
+            platform=platform,
             download_mode=download_mode,
             status="READY"
         )
@@ -42,6 +43,7 @@ class BatchManager:
         for data in items:
             item = DownloadItem(
                 batch_id=batch.id,
+                platform=data.get("platform", platform),
                 row_number=data["row_number"],
                 source_url=data["source_url"],
                 normalized_url=data["normalized_url"],
@@ -54,7 +56,7 @@ class BatchManager:
         db.close()
         return batch
         
-    def create_batch_from_single_url(self, url: str, download_mode: str = "COMPLETE") -> Batch:
+    def create_batch_from_single_url(self, url: str, download_mode: str = "COMPLETE", platform: str = "TIKTOK") -> Batch:
         db = SessionLocal()
         
         batch_code = f"batch_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
@@ -62,9 +64,19 @@ class BatchManager:
         url = url.strip()
         status = "READY"
         error_message = None
-        if "tiktok.com" not in url and "tiktokcdn.com" not in url:
-            status = "INVALID"
-            error_message = "Bukan URL TikTok"
+        
+        if platform == "TIKTOK":
+            if "tiktok.com" not in url and "tiktokcdn.com" not in url:
+                status = "INVALID"
+                error_message = "Bukan URL TikTok yang valid"
+        elif platform == "SHOPEE":
+            if "shp.ee" not in url and "shopee.co" not in url and "susercontent.com" not in url:
+                status = "INVALID"
+                error_message = "Bukan URL Shopee Video yang valid"
+        else:
+            if not any(k in url for k in ["tiktok.com", "tiktokcdn.com", "shp.ee", "shopee.co"]):
+                status = "INVALID"
+                error_message = "Bukan URL TikTok atau Shopee yang valid"
             
         batch = Batch(
             batch_code=batch_code,
@@ -73,6 +85,7 @@ class BatchManager:
             valid_count=1 if status == "READY" else 0,
             duplicate_count=0,
             invalid_count=1 if status == "INVALID" else 0,
+            platform=platform,
             download_mode=download_mode,
             status="READY"
         )
@@ -82,6 +95,7 @@ class BatchManager:
         
         item = DownloadItem(
             batch_id=batch.id,
+            platform=platform,
             row_number=1,
             source_url=url,
             normalized_url=url,
@@ -174,7 +188,7 @@ class BatchManager:
             ws = wb.active
             ws.title = "Rekap Download & Transkrip"
             
-            headers = ["No", "URL Sumber", "Judul Video", "File Video", "File Audio", "Transkrip Teks"]
+            headers = ["No", "Platform", "URL Sumber", "Judul Video", "File Video", "File Audio", "Transkrip Teks"]
             ws.append(headers)
             
             # Styling header
@@ -198,9 +212,11 @@ class BatchManager:
                 video_name = Path(item.video_path).name if item.video_path else "-"
                 audio_name = Path(item.audio_path).name if item.audio_path else "-"
                 transcript = item.transcript_text or "-"
+                platform_label = getattr(item, "platform", "TIKTOK") or "TIKTOK"
                 
                 row_data = [
                     idx,
+                    platform_label,
                     item.source_url,
                     item.video_title or "-",
                     video_name,
@@ -214,10 +230,10 @@ class BatchManager:
                 for col_num in range(1, len(row_data) + 1):
                     c = ws.cell(row=row_idx, column=col_num)
                     c.border = thin_border
-                    c.alignment = Alignment(vertical="top", wrap_text=(col_num in [3, 6]))
+                    c.alignment = Alignment(vertical="top", wrap_text=(col_num in [4, 7]))
 
             # Set column widths
-            col_widths = {1: 8, 2: 35, 3: 35, 4: 20, 5: 20, 6: 60}
+            col_widths = {1: 6, 2: 12, 3: 35, 4: 35, 5: 20, 6: 20, 7: 60}
             for col_idx, width in col_widths.items():
                 col_letter = openpyxl.utils.get_column_letter(col_idx)
                 ws.column_dimensions[col_letter].width = width
