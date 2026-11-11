@@ -19,7 +19,10 @@ def main():
     
     app = QApplication(sys.argv)
     
-    icon_path = str(Path(__file__).resolve().parent / "ui" / "icons.ico")
+    if hasattr(sys, '_MEIPASS'):
+        icon_path = str(Path(sys._MEIPASS) / "app" / "ui" / "icons.ico")
+    else:
+        icon_path = str(Path(__file__).resolve().parent / "ui" / "icons.ico")
     app.setWindowIcon(QIcon(icon_path))
     
     # Fix for Windows Taskbar icon

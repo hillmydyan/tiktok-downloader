@@ -1,17 +1,19 @@
 import asyncio
 from pathlib import Path
+from datetime import datetime
 from app.database.database import SessionLocal
 from app.database.models import DownloadItem, Batch
 from app.services.video_resolver import VideoResolver
 from app.services.download_service import DownloadService
+from app.services.transcription_service import TranscriptionService
 from app.utils.validators import FileValidator
 from app.config import settings
 from app.utils.logger import logger
-from datetime import datetime
 
 class QueueManager:
-    def __init__(self, concurrent_downloads: int = settings.DEFAULT_CONCURRENT_DOWNLOADS):
+    def __init__(self, concurrent_downloads: int = settings.DEFAULT_CONCURRENT_DOWNLOADS, item_callback=None):
         self.concurrent_downloads = concurrent_downloads
+        self.item_callback = item_callback
         self.queue = asyncio.Queue()
         self.workers = []
         self._is_running = False
@@ -31,7 +33,26 @@ class QueueManager:
         
     async def add_task(self, item_id: int):
         await self.queue.put(item_id)
-        
+
+    def _notify_callback(self, item: DownloadItem, event_type: str = "update", extra_data: dict = None):
+        if self.item_callback:
+            try:
+                data = {
+                    "item_id": item.id,
+                    "batch_id": item.batch_id,
+                    "row_number": item.row_number,
+                    "status": item.status,
+                    "title": item.video_title or "",
+                    "transcript": item.transcript_text or "",
+                    "event_type": event_type,
+                    "error_message": item.error_message or ""
+                }
+                if extra_data:
+                    data.update(extra_data)
+                self.item_callback(data)
+            except Exception as e:
+                logger.warning(f"Error in item_callback: {e}")
+                
     async def _worker(self, name: str):
         logger.info(f"{name} started.")
         while self._is_running:
@@ -48,59 +69,138 @@ class QueueManager:
         db = SessionLocal()
         item = db.query(DownloadItem).filter(DownloadItem.id == item_id).first()
         if not item:
+            db.close()
             return
             
         try:
             item.status = "RESOLVING"
             item.started_at = datetime.utcnow()
             db.commit()
+            self._notify_callback(item, "resolving")
             
-            video_url = await VideoResolver.resolve(item.source_url)
+            # 1. Resolve TikTok URL
+            resolved = await VideoResolver.resolve_full(item.source_url)
+            item.video_title = resolved.get("title", "")
+            video_url = resolved.get("video_url")
+            music_url = resolved.get("music_url")
+            
+            batch = db.query(Batch).filter(Batch.id == item.batch_id).first()
+            download_mode = (batch.download_mode or "COMPLETE").upper() if batch else "COMPLETE"
+            
+            batch_temp_dir = settings.BATCHES_DIR / batch.batch_code / "temp"
+            batch_completed_dir = settings.BATCHES_DIR / batch.batch_code / "completed"
+            batch_temp_dir.mkdir(parents=True, exist_ok=True)
+            batch_completed_dir.mkdir(parents=True, exist_ok=True)
             
             item.status = "DOWNLOADING"
             db.commit()
+            self._notify_callback(item, "downloading")
             
-            batch = db.query(Batch).filter(Batch.id == item.batch_id).first()
-            batch_dir = settings.BATCHES_DIR / batch.batch_code / "temp"
-            batch_dir.mkdir(parents=True, exist_ok=True)
+            final_video_path = None
+            final_audio_path = None
+            final_transcript_path = None
+            transcript_text = None
             
-            filename = f"{item.row_number:04d}_video.mp4"
-            temp_path = batch_dir / filename
-            
-            await DownloadService.download_file(video_url, temp_path)
-            
-            item.status = "VERIFYING"
-            item.temp_path = str(temp_path)
-            item.filename = filename
+            # 2. Download sesuai Mode
+            if download_mode in ["VIDEO", "COMPLETE"]:
+                if not video_url:
+                    raise ValueError("URL video MP4 tidak ditemukan.")
+                video_filename = f"{item.row_number:04d}_video.mp4"
+                temp_video = batch_temp_dir / video_filename
+                await DownloadService.download_file(video_url, temp_video)
+                
+                if not FileValidator.is_valid_video(temp_video):
+                    raise ValueError("File video rusak atau tidak valid.")
+                
+                dest_video = batch_completed_dir / video_filename
+                if dest_video.exists():
+                    dest_video.unlink()
+                temp_video.rename(dest_video)
+                final_video_path = dest_video
+                item.video_path = str(dest_video)
+                item.final_path = str(dest_video)
+                item.filename = video_filename
+                
+            if download_mode in ["AUDIO", "COMPLETE"]:
+                if music_url:
+                    audio_filename = f"{item.row_number:04d}_audio.mp3"
+                    temp_audio = batch_temp_dir / audio_filename
+                    await DownloadService.download_file(music_url, temp_audio)
+                    
+                    if FileValidator.is_valid_audio(temp_audio):
+                        dest_audio = batch_completed_dir / audio_filename
+                        if dest_audio.exists():
+                            dest_audio.unlink()
+                        temp_audio.rename(dest_audio)
+                        final_audio_path = dest_audio
+                        item.audio_path = str(dest_audio)
+                        if download_mode == "AUDIO":
+                            item.final_path = str(dest_audio)
+                            item.filename = audio_filename
+                    else:
+                        logger.warning(f"Audio validation failed for item {item.id}")
+                else:
+                    logger.info(f"Item {item.id}: Link direct CDN tidak menyediakan file audio MP3 terpisah.")
+
+            # 3. Transkripsi jika Mode == COMPLETE
+            if download_mode == "COMPLETE":
+                item.status = "TRANSCRIBING"
+                db.commit()
+                self._notify_callback(item, "transcribing")
+                
+                # Gunakan file audio untuk transkrip (lebih hemat bandwidth dibanding video)
+                target_audio_for_stt = final_audio_path or final_video_path
+                if target_audio_for_stt and target_audio_for_stt.exists():
+                    try:
+                        transcript_text = await TranscriptionService.transcribe_audio(target_audio_for_stt)
+                        item.transcript_text = transcript_text
+                        
+                        # Simpan ke file .txt
+                        txt_filename = f"{item.row_number:04d}_transkrip.txt"
+                        dest_txt = batch_completed_dir / txt_filename
+                        with open(dest_txt, "w", encoding="utf-8") as f:
+                            f.write(f"JUDUL : {item.video_title or 'Tanpa Judul'}\n")
+                            f.write(f"SUMBER: {item.source_url}\n")
+                            f.write(f"WAKTU : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
+                            f.write("=" * 60 + "\n\n")
+                            f.write("HASIL TRANSKRIP:\n")
+                            f.write(transcript_text + "\n")
+                            
+                        final_transcript_path = dest_txt
+                        item.transcript_path = str(dest_txt)
+                        logger.info(f"File transkrip disimpan: {dest_txt.name}")
+                    except Exception as stt_err:
+                        logger.error(f"Gagal transkrip untuk item {item.id}: {stt_err}")
+                        item.error_message = f"Transkrip dilewati: {str(stt_err)}"
+                        # Jika video/audio sudah ada, proses tetap dianggap sukses unduh
+                else:
+                    logger.warning(f"Tidak ada media audio yang bisa ditranskrip untuk item {item.id}")
+
+            # 4. Finalisasi item
+            item.status = "SUCCESS"
+            total_size = 0
+            for p in [final_video_path, final_audio_path, final_transcript_path]:
+                if p and Path(p).exists():
+                    total_size += Path(p).stat().st_size
+            item.file_size = total_size
+            item.completed_at = datetime.utcnow()
             db.commit()
+            self._notify_callback(item, "success")
             
-            if FileValidator.is_valid_video(temp_path):
-                completed_dir = settings.BATCHES_DIR / batch.batch_code / "completed"
-                completed_dir.mkdir(parents=True, exist_ok=True)
-                final_path = completed_dir / filename
-                
-                # Replace if exists, or rename
-                if final_path.exists():
-                    final_path.unlink()
-                temp_path.rename(final_path)
-                
-                item.final_path = str(final_path)
-                item.status = "SUCCESS"
-                item.file_size = final_path.stat().st_size
-            else:
-                item.status = "FAILED"
-                item.error_message = "File validation failed or file is corrupted."
-                
         except Exception as e:
+            logger.error(f"Error processing item {item_id}: {e}")
             item.attempt_count += 1
             if item.attempt_count >= settings.DEFAULT_MAX_RETRY:
                 item.status = "FAILED"
                 item.error_message = str(e)
+                item.completed_at = datetime.utcnow()
+                db.commit()
+                self._notify_callback(item, "failed")
             else:
                 item.status = "RETRYING"
+                db.commit()
+                self._notify_callback(item, "retrying")
                 logger.warning(f"Retrying item {item_id}, attempt {item.attempt_count}")
                 await self.add_task(item_id)
         finally:
-            if item.status in ["SUCCESS", "FAILED"]:
-                item.completed_at = datetime.utcnow()
-            db.commit()
+            db.close()

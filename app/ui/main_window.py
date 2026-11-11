@@ -3,31 +3,191 @@ import asyncio
 from pathlib import Path
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, 
-    QFileDialog, QMessageBox, QProgressBar, QLineEdit, QFrame, QGroupBox, QPlainTextEdit, QGridLayout
+    QFileDialog, QMessageBox, QProgressBar, QLineEdit, QFrame, QGroupBox, QPlainTextEdit, 
+    QGridLayout, QRadioButton, QButtonGroup, QDialog, QCheckBox
 )
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import Qt, QThread, Signal, QTimer
 from PySide6.QtGui import QFont, QIcon, QColor
 
 from app.services.excel_service import ExcelService
+from app.services.settings_service import SettingsService
+from app.services.transcription_service import TranscriptionService
 from app.core.batch_manager import BatchManager
-from app.database.database import SessionLocal
-from app.database.models import Batch
+from app.database.database import SessionLocal, init_db
+from app.database.models import Batch, DownloadItem
 from app.config import settings
+
+class ApiTestWorker(QThread):
+    result_signal = Signal(bool, str)
+
+    def __init__(self, key: str):
+        super().__init__()
+        self.key = key
+
+    def run(self):
+        try:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            ok, msg = loop.run_until_complete(TranscriptionService.test_api_key(self.key))
+            self.result_signal.emit(ok, msg)
+        except Exception as e:
+            self.result_signal.emit(False, str(e))
+        finally:
+            loop.close()
+
+class SettingsDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Pengaturan API Gemini (Transkripsi)")
+        self.resize(520, 340)
+        self.setStyleSheet("""
+            QDialog {
+                background-color: #0f172a;
+                color: #f8fafc;
+            }
+            QLabel {
+                color: #e2e8f0;
+                font-family: 'Segoe UI', sans-serif;
+            }
+            QLineEdit {
+                background-color: #1e293b;
+                border: 1px solid #334155;
+                border-radius: 6px;
+                padding: 10px;
+                color: #f8fafc;
+                font-size: 13px;
+            }
+            QPushButton {
+                background-color: #334155;
+                color: #f8fafc;
+                border: none;
+                border-radius: 6px;
+                padding: 9px 16px;
+                font-weight: bold;
+            }
+            QPushButton:hover {
+                background-color: #475569;
+            }
+            QPushButton#primaryBtn {
+                background-color: #0284c7;
+            }
+            QPushButton#primaryBtn:hover {
+                background-color: #0369a1;
+            }
+        """)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(25, 25, 25, 25)
+        layout.setSpacing(15)
+
+        title = QLabel("Konfigurasi Google Gemini API")
+        title.setStyleSheet("font-size: 18px; font-weight: bold; color: #ffffff;")
+        layout.addWidget(title)
+
+        desc = QLabel(
+            "API Key digunakan untuk transkrip audio ke teks secara otomatis.\n"
+            "Dapatkan API Key gratis di: https://aistudio.google.com/"
+        )
+        desc.setStyleSheet("color: #94a3b8; font-size: 12px; line-height: 1.4;")
+        layout.addWidget(desc)
+
+        lbl_key = QLabel("Gemini API Key:")
+        lbl_key.setStyleSheet("font-weight: bold; font-size: 13px; margin-top: 5px;")
+        layout.addWidget(lbl_key)
+
+        self.input_key = QLineEdit()
+        self.input_key.setPlaceholderText("Tempel (paste) AIzaSy... di sini")
+        current_key = SettingsService.get_gemini_api_key()
+        self.input_key.setText(current_key)
+        self.input_key.setEchoMode(QLineEdit.EchoMode.Password)
+        layout.addWidget(self.input_key)
+
+        self.chk_show = QCheckBox("Tampilkan API Key")
+        self.chk_show.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        self.chk_show.toggled.connect(self.toggle_show_key)
+        layout.addWidget(self.chk_show)
+
+        self.lbl_status = QLabel("")
+        self.lbl_status.setStyleSheet("font-size: 12px; padding: 4px;")
+        self.lbl_status.setWordWrap(True)
+        layout.addWidget(self.lbl_status)
+
+        layout.addStretch()
+
+        # Action Buttons
+        btn_layout = QHBoxLayout()
+        self.btn_test = QPushButton("🔍 Test Koneksi")
+        self.btn_test.clicked.connect(self.test_connection)
+        
+        self.btn_save = QPushButton("💾 Simpan")
+        self.btn_save.setObjectName("primaryBtn")
+        self.btn_save.clicked.connect(self.save_key)
+
+        btn_cancel = QPushButton("Tutup")
+        btn_cancel.clicked.connect(self.reject)
+
+        btn_layout.addWidget(self.btn_test)
+        btn_layout.addStretch()
+        btn_layout.addWidget(btn_cancel)
+        btn_layout.addWidget(self.btn_save)
+        layout.addLayout(btn_layout)
+
+        self.test_worker = None
+
+    def toggle_show_key(self, checked):
+        if checked:
+            self.input_key.setEchoMode(QLineEdit.EchoMode.Normal)
+        else:
+            self.input_key.setEchoMode(QLineEdit.EchoMode.Password)
+
+    def test_connection(self):
+        key = self.input_key.text().strip()
+        if not key:
+            self.lbl_status.setText("⚠️ Masukkan API Key terlebih dahulu.")
+            self.lbl_status.setStyleSheet("color: #f87171;")
+            return
+
+        self.btn_test.setEnabled(False)
+        self.lbl_status.setText("⏳ Menguji koneksi ke Google Gemini...")
+        self.lbl_status.setStyleSheet("color: #fbbf24;")
+
+        self.test_worker = ApiTestWorker(key)
+        self.test_worker.result_signal.connect(self.on_test_result)
+        self.test_worker.start()
+
+    def on_test_result(self, ok: bool, msg: str):
+        self.btn_test.setEnabled(True)
+        if ok:
+            self.lbl_status.setText(f"✅ {msg}")
+            self.lbl_status.setStyleSheet("color: #34d399; font-weight: bold;")
+        else:
+            self.lbl_status.setText(f"❌ {msg}")
+            self.lbl_status.setStyleSheet("color: #f87171; font-weight: bold;")
+
+    def save_key(self):
+        key = self.input_key.text().strip()
+        SettingsService.set_gemini_api_key(key)
+        QMessageBox.information(self, "Sukses", "Gemini API Key berhasil disimpan!")
+        self.accept()
 
 class BatchWorker(QThread):
     finished_signal = Signal(int)
     error_signal = Signal(str)
+    item_signal = Signal(dict)
 
     def __init__(self, batch_id):
         super().__init__()
         self.batch_id = batch_id
         
+    def _item_callback(self, data):
+        self.item_signal.emit(data)
+
     def run(self):
         try:
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
             
-            manager = BatchManager()
+            manager = BatchManager(item_callback=self._item_callback)
             loop.run_until_complete(manager.start_batch(self.batch_id))
             
             self.finished_signal.emit(self.batch_id)
@@ -39,9 +199,12 @@ class BatchWorker(QThread):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Kurma TikTok Downloader")
-        self.resize(900, 750)
+        self.setWindowTitle("Kurma TikTok Downloader - Audio & Transkrip")
+        self.resize(960, 800)
         
+        # Inisialisasi migrasi database
+        init_db()
+
         # Apply Global Style (Dark Theme)
         self.setStyleSheet("""
             QMainWindow {
@@ -56,19 +219,20 @@ class MainWindow(QMainWindow):
                 background-color: #1e293b;
                 border-radius: 8px;
                 border: 1px solid #334155;
-                margin-top: 15px;
+                margin-top: 10px;
             }
             QGroupBox::title {
                 subcontrol-origin: margin;
                 left: 10px;
-                padding: 0 3px;
+                padding: 0 5px;
                 color: #94a3b8;
                 font-weight: bold;
+                font-size: 11px;
             }
             QLineEdit {
                 background-color: #0f172a;
                 border: 1px solid #334155;
-                border-radius: 4px;
+                border-radius: 6px;
                 padding: 8px;
                 color: #f8fafc;
             }
@@ -76,7 +240,7 @@ class MainWindow(QMainWindow):
                 background-color: #334155;
                 color: #f8fafc;
                 border: none;
-                border-radius: 4px;
+                border-radius: 6px;
                 padding: 8px 16px;
                 font-weight: bold;
             }
@@ -85,8 +249,9 @@ class MainWindow(QMainWindow):
             }
             QPushButton#primaryButton {
                 background-color: #0284c7;
-                font-size: 14px;
+                font-size: 15px;
                 padding: 12px;
+                border-radius: 6px;
             }
             QPushButton#primaryButton:hover {
                 background-color: #0369a1;
@@ -96,9 +261,25 @@ class MainWindow(QMainWindow):
                 color: #64748b;
                 border: 1px solid #334155;
             }
+            QRadioButton {
+                color: #f1f5f9;
+                font-size: 13px;
+                font-weight: 600;
+                spacing: 8px;
+            }
+            QRadioButton::indicator {
+                width: 18px;
+                height: 18px;
+                border-radius: 9px;
+                border: 2px solid #64748b;
+                background-color: #0f172a;
+            }
+            QRadioButton::indicator:checked {
+                background-color: #0284c7;
+                border: 2px solid #38bdf8;
+            }
             QPlainTextEdit {
                 background-color: #0B1120;
-                color: #10b981;
                 border: 1px solid #334155;
                 border-radius: 8px;
                 padding: 10px;
@@ -109,42 +290,73 @@ class MainWindow(QMainWindow):
         central_widget = QWidget()
         self.setCentralWidget(central_widget)
         main_layout = QVBoxLayout(central_widget)
-        main_layout.setContentsMargins(30, 30, 30, 30)
-        main_layout.setSpacing(20)
+        main_layout.setContentsMargins(25, 20, 25, 20)
+        main_layout.setSpacing(14)
 
         # Header Section
         header_layout = QHBoxLayout()
         title_layout = QVBoxLayout()
         title_label = QLabel("kurma tiktok downloader")
-        title_label.setStyleSheet("font-size: 26px; font-weight: bold; color: #ffffff;")
-        subtitle_label = QLabel("Unduh video TikTok tanpa watermark secara instan via tautan tunggal atau file batch Excel.")
-        subtitle_label.setStyleSheet("color: #94a3b8;")
+        title_label.setStyleSheet("font-size: 24px; font-weight: bold; color: #ffffff;")
+        subtitle_label = QLabel("Unduh video tanpa watermark, ekstrak audio MP3, & transkrip otomatis untuk copywriting.")
+        subtitle_label.setStyleSheet("color: #94a3b8; font-size: 12px;")
         title_layout.addWidget(title_label)
         title_layout.addWidget(subtitle_label)
-        
-        path_group = QFrame()
-        path_group.setStyleSheet("background-color: #1e293b; border-radius: 8px; border: 1px solid #334155; padding: 10px;")
-        path_layout = QVBoxLayout(path_group)
-        path_layout.setContentsMargins(15, 10, 15, 10)
-        path_label_title = QLabel("Lokasi Penyimpanan:")
-        path_label_title.setStyleSheet("color: #94a3b8; font-size: 11px; border: none;")
-        self.path_label = QLabel(str(Path(settings.DOWNLOADS_DIR).resolve()))
-        self.path_label.setStyleSheet("color: #f1f5f9; font-weight: bold; border: none;")
-        path_layout.addWidget(path_label_title)
-        path_layout.addWidget(self.path_label)
-
         header_layout.addLayout(title_layout)
         header_layout.addStretch()
-        header_layout.addWidget(path_group)
+
+        # API Key Status & Settings Button
+        settings_box = QFrame()
+        settings_box.setStyleSheet("background-color: #1e293b; border-radius: 8px; border: 1px solid #334155; padding: 6px;")
+        settings_box_layout = QHBoxLayout(settings_box)
+        settings_box_layout.setContentsMargins(10, 5, 10, 5)
+        
+        self.api_badge = QLabel("API Gemini: ...")
+        self.api_badge.setStyleSheet("font-size: 11px; font-weight: bold; border: none;")
+        
+        btn_open_settings = QPushButton("⚙️ Pengaturan API")
+        btn_open_settings.setStyleSheet("background-color: #0f172a; font-size: 11px; padding: 6px 12px; border: 1px solid #334155;")
+        btn_open_settings.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_open_settings.clicked.connect(self.open_settings)
+        
+        settings_box_layout.addWidget(self.api_badge)
+        settings_box_layout.addSpacing(10)
+        settings_box_layout.addWidget(btn_open_settings)
+        
+        header_layout.addWidget(settings_box)
         main_layout.addLayout(header_layout)
 
-        # Input Section
+        # Mode Selection Group
+        mode_group = QGroupBox("PILIHAN MODE DOWNLOAD")
+        mode_layout = QHBoxLayout(mode_group)
+        mode_layout.setContentsMargins(20, 18, 20, 14)
+        mode_layout.setSpacing(25)
+
+        self.radio_video = QRadioButton("🎬 Video Saja (.mp4)")
+        self.radio_audio = QRadioButton("🎵 Sound Saja (.mp3)")
+        self.radio_complete = QRadioButton("📝 Lengkap (Video + Sound + Transkrip)")
+
+        saved_mode = SettingsService.get_download_mode()
+        if saved_mode == "VIDEO":
+            self.radio_video.setChecked(True)
+        elif saved_mode == "AUDIO":
+            self.radio_audio.setChecked(True)
+        else:
+            self.radio_complete.setChecked(True)
+
+        mode_layout.addWidget(self.radio_video)
+        mode_layout.addWidget(self.radio_audio)
+        mode_layout.addWidget(self.radio_complete)
+        mode_layout.addStretch()
+        main_layout.addWidget(mode_group)
+
+        # Input Section (Single Link & Excel)
         input_layout = QHBoxLayout()
         
         # Single Link
-        single_group = QGroupBox("INPUT LINK")
+        single_group = QGroupBox("INPUT LINK TIKTOK")
         single_layout = QVBoxLayout(single_group)
-        single_layout.setContentsMargins(15, 25, 15, 15)
+        single_layout.setContentsMargins(15, 20, 15, 12)
         single_input_layout = QHBoxLayout()
         self.single_url_input = QLineEdit()
         self.single_url_input.setPlaceholderText("https://www.tiktok.com/@username/video/...")
@@ -165,7 +377,7 @@ class MainWindow(QMainWindow):
         # Bulk Excel
         bulk_group = QGroupBox("IMPORT EXCEL")
         bulk_layout = QVBoxLayout(bulk_group)
-        bulk_layout.setContentsMargins(15, 25, 15, 15)
+        bulk_layout.setContentsMargins(15, 20, 15, 12)
         bulk_input_layout = QHBoxLayout()
         
         self.bulk_path_input = QLineEdit()
@@ -177,13 +389,13 @@ class MainWindow(QMainWindow):
         
         btn_clear = QPushButton("X")
         btn_clear.clicked.connect(self.clear_excel)
-        btn_clear.setFixedWidth(40)
+        btn_clear.setFixedWidth(36)
         
         bulk_input_layout.addWidget(self.bulk_path_input)
         bulk_input_layout.addWidget(btn_browse)
         bulk_input_layout.addWidget(btn_clear)
         
-        bulk_help = QLabel("Kolom format Excel: kolom pertama berisi daftar link URL.")
+        bulk_help = QLabel("Kolom format Excel: kolom pertama 'video_url'.")
         bulk_help.setStyleSheet("color: #94a3b8; font-size: 11px;")
         
         bulk_layout.addLayout(bulk_input_layout)
@@ -203,18 +415,18 @@ class MainWindow(QMainWindow):
         status_frame = QFrame()
         status_frame.setStyleSheet("background-color: #0B1120; border: 1px solid #334155; border-radius: 8px;")
         status_layout = QHBoxLayout(status_frame)
-        status_layout.setContentsMargins(15, 10, 15, 10)
+        status_layout.setContentsMargins(15, 8, 15, 8)
         
         status_title = QLabel("STATUS:")
-        status_title.setStyleSheet("font-weight: bold; border: none;")
+        status_title.setStyleSheet("font-weight: bold; border: none; font-size: 12px;")
         self.status_badge = QLabel("READY")
         self.status_badge.setStyleSheet("background-color: #064e3b; color: #34d399; padding: 4px 12px; border-radius: 4px; font-weight: bold; border: none;")
         
-        self.status_text = QLabel("Sistem siap. Silakan input link atau import excel.")
-        self.status_text.setStyleSheet("color: #94a3b8; border: none;")
+        self.status_text = QLabel("Sistem siap. Pilih mode dan silakan input link / excel.")
+        self.status_text.setStyleSheet("color: #94a3b8; border: none; font-size: 12px;")
         
         self.lbl_stats = QLabel("Antrean: 0   Berhasil: 0   Gagal: 0")
-        self.lbl_stats.setStyleSheet("color: #94a3b8; font-weight: bold; border: none;")
+        self.lbl_stats.setStyleSheet("color: #94a3b8; font-weight: bold; border: none; font-size: 12px;")
         
         status_layout.addWidget(status_title)
         status_layout.addWidget(self.status_badge)
@@ -225,34 +437,80 @@ class MainWindow(QMainWindow):
         
         main_layout.addWidget(status_frame)
 
-        # Log Section
-        log_header_layout = QHBoxLayout()
-        log_title = QLabel("LOG APP")
-        log_title.setStyleSheet("font-weight: bold; color: #94a3b8;")
-        
+        # Bottom 2-Column Split: Log (Left) and Transcript Preview (Right)
+        bottom_layout = QHBoxLayout()
+        bottom_layout.setSpacing(15)
+
+        # Left Column: Log
+        log_container = QVBoxLayout()
+        log_header = QHBoxLayout()
+        log_title = QLabel("LOG PROSES")
+        log_title.setStyleSheet("font-weight: bold; color: #94a3b8; font-size: 11px;")
         btn_clear_log = QPushButton("Bersihkan")
-        btn_clear_log.setStyleSheet("background: transparent; color: #0ea5e9; border: none; font-weight: normal;")
+        btn_clear_log.setStyleSheet("background: transparent; color: #0ea5e9; border: none; font-weight: normal; font-size: 11px;")
         btn_clear_log.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_clear_log.clicked.connect(lambda: self.log_text.clear())
-        
-        log_header_layout.addWidget(log_title)
-        log_header_layout.addStretch()
-        log_header_layout.addWidget(btn_clear_log)
-        
-        main_layout.addLayout(log_header_layout)
-        
+        log_header.addWidget(log_title)
+        log_header.addStretch()
+        log_header.addWidget(btn_clear_log)
+        log_container.addLayout(log_header)
+
         self.log_text = QPlainTextEdit()
         self.log_text.setReadOnly(True)
-        main_layout.addWidget(self.log_text)
+        self.log_text.setStyleSheet("color: #10b981; font-size: 11px;")
+        log_container.addWidget(self.log_text)
+        bottom_layout.addLayout(log_container, stretch=1)
+
+        # Right Column: Transcript Preview (for Copywriters)
+        preview_container = QVBoxLayout()
+        preview_header = QHBoxLayout()
+        preview_title = QLabel("PREVIEW TRANSKRIP TERAKHIR")
+        preview_title.setStyleSheet("font-weight: bold; color: #38bdf8; font-size: 11px;")
         
-        self.log("SISTEM", "Memulai mesin kurma tiktok downloader v1.0...")
-        self.log("MODUL", "Pengurai metadata TikTok siap digunakan (No-Watermark engine active).")
-        self.log("STATUS", f"Direktori tujuan terdeteksi: {Path(settings.DOWNLOADS_DIR).resolve()}")
-        self.log("READY", "Menunggu input pengguna...")
+        self.btn_copy_transcript = QPushButton("📋 Salin Teks")
+        self.btn_copy_transcript.setStyleSheet("background-color: #0284c7; color: #ffffff; padding: 4px 10px; font-size: 11px; border-radius: 4px;")
+        self.btn_copy_transcript.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_copy_transcript.clicked.connect(self.copy_transcript_to_clipboard)
+        
+        preview_header.addWidget(preview_title)
+        preview_header.addStretch()
+        preview_header.addWidget(self.btn_copy_transcript)
+        preview_container.addLayout(preview_header)
+
+        self.transcript_preview = QPlainTextEdit()
+        self.transcript_preview.setReadOnly(True)
+        self.transcript_preview.setPlaceholderText("Hasil transkrip copywriting akan muncul di sini secara otomatis...")
+        self.transcript_preview.setStyleSheet("color: #f8fafc; font-size: 12px; line-height: 1.4;")
+        preview_container.addWidget(self.transcript_preview)
+        bottom_layout.addLayout(preview_container, stretch=1)
+
+        main_layout.addLayout(bottom_layout, stretch=1)
+
+        # Update API Badge on Startup
+        self.update_api_status()
+
+        self.log("SISTEM", "Kurma TikTok Downloader v2.0 siap.")
+        self.log("STATUS", f"Penyimpanan: {Path(settings.DOWNLOADS_DIR).resolve()}")
+        self.log("READY", "Silakan pilih mode download dan mulai.")
 
         self.current_batch = None
         self.worker = None
         self.excel_path = None
+
+    def update_api_status(self):
+        key = SettingsService.get_gemini_api_key()
+        if key:
+            self.api_badge.setText("API Gemini: ✅ Aktif")
+            self.api_badge.setStyleSheet("color: #34d399; font-weight: bold; font-size: 11px;")
+        else:
+            self.api_badge.setText("API Gemini: ⚠️ Belum Diatur")
+            self.api_badge.setStyleSheet("color: #fbbf24; font-weight: bold; font-size: 11px;")
+
+    def open_settings(self):
+        dlg = SettingsDialog(self)
+        if dlg.exec():
+            self.update_api_status()
+            self.log("INFO", "Pengaturan API Key diperbarui.")
 
     def log(self, tag, message):
         from datetime import datetime
@@ -274,20 +532,58 @@ class MainWindow(QMainWindow):
             self.excel_path = file_name
             self.bulk_path_input.setText(Path(file_name).name)
             self.log("INFO", f"Excel dimuat: {file_name}")
-            # Hapus single link jika ada agar tidak bentrok
             self.single_url_input.clear()
 
+    def get_selected_mode(self) -> str:
+        if self.radio_video.isChecked():
+            return "VIDEO"
+        elif self.radio_audio.isChecked():
+            return "AUDIO"
+        else:
+            return "COMPLETE"
+
+    def copy_transcript_to_clipboard(self):
+        text = self.transcript_preview.toPlainText().strip()
+        if not text:
+            QMessageBox.information(self, "Info", "Belum ada teks transkrip untuk disalin.")
+            return
+            
+        clipboard = QApplication.clipboard()
+        clipboard.setText(text)
+        self.btn_copy_transcript.setText("✅ Tersalin!")
+        QTimer.singleShot(2000, lambda: self.btn_copy_transcript.setText("📋 Salin Teks"))
+
     def start_download(self):
+        mode = self.get_selected_mode()
+        SettingsService.set_download_mode(mode)
+        
+        # Cek API Key jika mode COMPLETE
+        if mode == "COMPLETE":
+            key = SettingsService.get_gemini_api_key()
+            if not key:
+                reply = QMessageBox.question(
+                    self, 
+                    "API Key Belum Diatur", 
+                    "Anda memilih mode 'Lengkap (dengan Transkrip)', tetapi API Key Gemini belum diatur.\n\n"
+                    "Apakah Anda ingin memasukkan API Key sekarang?\n"
+                    "(Jika pilih 'No', download tetap berjalan tetapi tanpa transkrip teks)",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+                )
+                if reply == QMessageBox.StandardButton.Yes:
+                    self.open_settings()
+                    if not SettingsService.get_gemini_api_key():
+                        return
+
         url = self.single_url_input.text().strip()
         manager = BatchManager()
         
         try:
             if self.excel_path:
-                self.log("PROCESS", f"Membuat antrean dari file Excel: {Path(self.excel_path).name}")
-                self.current_batch = manager.create_batch_from_excel(self.excel_path)
+                self.log("PROCESS", f"Membuat antrean dari file Excel: {Path(self.excel_path).name} (Mode: {mode})")
+                self.current_batch = manager.create_batch_from_excel(self.excel_path, download_mode=mode)
             elif url:
-                self.log("PROCESS", "Membuat antrean dari tautan tunggal...")
-                self.current_batch = manager.create_batch_from_single_url(url)
+                self.log("PROCESS", f"Membuat antrean dari tautan tunggal... (Mode: {mode})")
+                self.current_batch = manager.create_batch_from_single_url(url, download_mode=mode)
             else:
                 QMessageBox.warning(self, "Peringatan", "Harap masukkan URL atau pilih file Excel.")
                 return
@@ -296,12 +592,13 @@ class MainWindow(QMainWindow):
                 self.lbl_stats.setText(f"Antrean: {self.current_batch.valid_count}   Berhasil: 0   Gagal: 0")
                 self.status_badge.setText("RUNNING")
                 self.status_badge.setStyleSheet("background-color: #78350f; color: #fbbf24; padding: 4px 12px; border-radius: 4px; font-weight: bold; border: none;")
-                self.status_text.setText("Mengunduh video, mohon tunggu...")
+                self.status_text.setText("Sedang memproses, mohon tunggu...")
                 self.btn_start.setEnabled(False)
                 
-                self.log("START", f"Memulai unduhan (Batch ID: {self.current_batch.id})...")
+                self.log("START", f"Memulai proses (Batch ID: {self.current_batch.id}, Mode: {mode})...")
                 
                 self.worker = BatchWorker(self.current_batch.id)
+                self.worker.item_signal.connect(self.on_item_event)
                 self.worker.finished_signal.connect(self.on_download_finished)
                 self.worker.error_signal.connect(self.on_download_error)
                 self.worker.start()
@@ -313,6 +610,35 @@ class MainWindow(QMainWindow):
             self.log("ERROR", str(e))
             QMessageBox.critical(self, "Error", f"Gagal:\n{str(e)}")
 
+    def on_item_event(self, data: dict):
+        event_type = data.get("event_type")
+        row = data.get("row_number", 1)
+        title = data.get("title", "")
+        short_title = (title[:40] + "...") if len(title) > 40 else title
+        
+        if event_type == "resolving":
+            self.log("RESOLVE", f"Item #{row}: Mengambil link video & audio...")
+        elif event_type == "downloading":
+            self.log("DOWNLOAD", f"Item #{row}: Mengunduh file media ({short_title})...")
+        elif event_type == "transcribing":
+            self.log("AI-STT", f"Item #{row}: Mengirim audio ke Gemini untuk transkripsi teks...")
+            self.status_text.setText(f"Sedang mentranskrip audio item #{row} via Gemini...")
+        elif event_type == "success":
+            self.log("SUKSES", f"Item #{row} selesai diproses.")
+            err_msg = data.get("error_message", "")
+            if err_msg and "Transkrip" in err_msg:
+                self.log("PERINGATAN", f"Item #{row}: {err_msg}")
+                
+            transcript = data.get("transcript", "")
+            if transcript:
+                preview_header = f"=== [Item #{row}] {title} ===\n\n"
+                self.transcript_preview.setPlainText(preview_header + transcript)
+            elif err_msg and "Transkrip" in err_msg:
+                self.transcript_preview.setPlainText(f"⚠️ [Item #{row}] Transkrip tidak tersedia:\n{err_msg}")
+        elif event_type == "failed":
+            err = data.get("error_message", "Gagal")
+            self.log("GAGAL", f"Item #{row}: {err}")
+
     def on_download_finished(self, batch_id):
         self.btn_start.setEnabled(True)
         
@@ -321,13 +647,14 @@ class MainWindow(QMainWindow):
         
         self.status_badge.setText("DONE")
         self.status_badge.setStyleSheet("background-color: #1e3a8a; color: #60a5fa; padding: 4px 12px; border-radius: 4px; font-weight: bold; border: none;")
-        self.status_text.setText("Unduhan selesai diproses.")
+        self.status_text.setText("Semua proses selesai.")
         
         self.lbl_stats.setText(f"Antrean: 0   Berhasil: {batch.success_count}   Gagal: {batch.failed_count}")
-        
-        self.log("FINISH", f"Proses selesai! Sukses: {batch.success_count}, Gagal: {batch.failed_count}")
+        self.log("FINISH", f"Proses selesai! Berhasil: {batch.success_count}, Gagal: {batch.failed_count}")
         if batch.zip_path:
             self.log("FINISH", f"File ZIP tersimpan di: {batch.zip_path}")
+            
+        db.close()
             
     def on_download_error(self, error_msg):
         self.btn_start.setEnabled(True)

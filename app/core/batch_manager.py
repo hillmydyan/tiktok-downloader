@@ -2,6 +2,8 @@ import uuid
 import asyncio
 from datetime import datetime
 from pathlib import Path
+import openpyxl
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 
 from app.database.database import SessionLocal
 from app.database.models import Batch, DownloadItem
@@ -12,11 +14,12 @@ from app.config import settings
 from app.utils.logger import logger
 
 class BatchManager:
-    def __init__(self):
-        self.queue_manager = QueueManager()
+    def __init__(self, item_callback=None):
+        self.item_callback = item_callback
+        self.queue_manager = QueueManager(item_callback=item_callback)
         self._current_batch_id = None
         
-    def create_batch_from_excel(self, file_path: str) -> Batch:
+    def create_batch_from_excel(self, file_path: str, download_mode: str = "COMPLETE") -> Batch:
         db = SessionLocal()
         items, summary = ExcelService.parse_and_validate(file_path)
         
@@ -29,6 +32,7 @@ class BatchManager:
             valid_count=summary["valid"],
             duplicate_count=summary["duplicate"],
             invalid_count=summary["invalid"],
+            download_mode=download_mode,
             status="READY"
         )
         db.add(batch)
@@ -47,9 +51,10 @@ class BatchManager:
             db.add(item)
             
         db.commit()
+        db.close()
         return batch
         
-    def create_batch_from_single_url(self, url: str) -> Batch:
+    def create_batch_from_single_url(self, url: str, download_mode: str = "COMPLETE") -> Batch:
         db = SessionLocal()
         
         batch_code = f"batch_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
@@ -68,6 +73,7 @@ class BatchManager:
             valid_count=1 if status == "READY" else 0,
             duplicate_count=0,
             invalid_count=1 if status == "INVALID" else 0,
+            download_mode=download_mode,
             status="READY"
         )
         db.add(batch)
@@ -84,6 +90,7 @@ class BatchManager:
         )
         db.add(item)
         db.commit()
+        db.close()
         
         return batch
         
@@ -94,16 +101,19 @@ class BatchManager:
         
         if not batch:
             logger.error(f"Batch {batch_id} not found.")
+            db.close()
             return
             
         batch.status = "RUNNING"
         db.commit()
         
         valid_items = db.query(DownloadItem).filter(DownloadItem.batch_id == batch_id, DownloadItem.status == "READY").all()
+        item_ids = [item.id for item in valid_items]
+        db.close()
         
         await self.queue_manager.start()
-        for item in valid_items:
-            await self.queue_manager.add_task(item.id)
+        for item_id in item_ids:
+            await self.queue_manager.add_task(item_id)
             
         await self.queue_manager.queue.join()
         await self.queue_manager.stop()
@@ -113,6 +123,9 @@ class BatchManager:
     def finalize_batch(self, batch_id: int):
         db = SessionLocal()
         batch = db.query(Batch).filter(Batch.id == batch_id).first()
+        if not batch:
+            db.close()
+            return
         
         success_count = db.query(DownloadItem).filter(DownloadItem.batch_id == batch_id, DownloadItem.status == "SUCCESS").count()
         failed_count = db.query(DownloadItem).filter(DownloadItem.batch_id == batch_id, DownloadItem.status == "FAILED").count()
@@ -123,12 +136,25 @@ class BatchManager:
         db.commit()
         
         completed_items = db.query(DownloadItem).filter(DownloadItem.batch_id == batch_id, DownloadItem.status == "SUCCESS").all()
-        files_to_zip = [Path(item.final_path) for item in completed_items if item.final_path]
         
-        zip_name = f"hasil_download_{datetime.now().strftime('%Y-%m-%d_%H-%M')}.zip"
+        # Kumpulkan semua file hasil (video, audio, transkrip)
+        files_to_zip = set()
+        for item in completed_items:
+            for p in [item.video_path, item.audio_path, item.transcript_path, item.final_path]:
+                if p and Path(p).exists():
+                    files_to_zip.add(Path(p))
+                    
+        # Buat file Excel Rekap Transkrip jika batch memiliki transkrip atau banyak item
+        batch_completed_dir = settings.BATCHES_DIR / batch.batch_code / "completed"
+        batch_completed_dir.mkdir(parents=True, exist_ok=True)
+        summary_excel_path = self._generate_excel_summary(batch_completed_dir, completed_items, batch.download_mode)
+        if summary_excel_path and summary_excel_path.exists():
+            files_to_zip.add(summary_excel_path)
+        
+        zip_name = f"hasil_download_{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}.zip"
         zip_path = settings.COMPLETED_DIR / zip_name
         
-        if ZipManager.create_zip(zip_path, files_to_zip):
+        if ZipManager.create_zip(zip_path, list(files_to_zip)):
             batch.zip_path = str(zip_path)
             batch.status = "COMPLETED" if failed_count == 0 else "COMPLETED_WITH_ERRORS"
         else:
@@ -137,3 +163,69 @@ class BatchManager:
         batch.completed_at = datetime.utcnow()
         db.commit()
         logger.info(f"Batch {batch_id} finalized with status {batch.status}")
+        db.close()
+
+    def _generate_excel_summary(self, target_dir: Path, items, download_mode: str) -> Path:
+        """
+        Membuat file Excel rekapitulasi download dan transkrip untuk tim copywriting.
+        """
+        try:
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.title = "Rekap Download & Transkrip"
+            
+            headers = ["No", "URL Sumber", "Judul Video", "File Video", "File Audio", "Transkrip Teks"]
+            ws.append(headers)
+            
+            # Styling header
+            header_fill = PatternFill(start_color="1E293B", end_color="1E293B", fill_type="solid")
+            header_font = Font(name="Segoe UI", size=11, bold=True, color="FFFFFF")
+            thin_border = Border(
+                left=Side(style='thin', color='CBD5E1'),
+                right=Side(style='thin', color='CBD5E1'),
+                top=Side(style='thin', color='CBD5E1'),
+                bottom=Side(style='thin', color='CBD5E1')
+            )
+            
+            for col_num in range(1, len(headers) + 1):
+                cell = ws.cell(row=1, column=col_num)
+                cell.fill = header_fill
+                cell.font = header_font
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+                cell.border = thin_border
+            
+            for idx, item in enumerate(items, start=1):
+                video_name = Path(item.video_path).name if item.video_path else "-"
+                audio_name = Path(item.audio_path).name if item.audio_path else "-"
+                transcript = item.transcript_text or "-"
+                
+                row_data = [
+                    idx,
+                    item.source_url,
+                    item.video_title or "-",
+                    video_name,
+                    audio_name,
+                    transcript
+                ]
+                ws.append(row_data)
+                
+                # Style row
+                row_idx = idx + 1
+                for col_num in range(1, len(row_data) + 1):
+                    c = ws.cell(row=row_idx, column=col_num)
+                    c.border = thin_border
+                    c.alignment = Alignment(vertical="top", wrap_text=(col_num in [3, 6]))
+
+            # Set column widths
+            col_widths = {1: 8, 2: 35, 3: 35, 4: 20, 5: 20, 6: 60}
+            for col_idx, width in col_widths.items():
+                col_letter = openpyxl.utils.get_column_letter(col_idx)
+                ws.column_dimensions[col_letter].width = width
+
+            summary_file = target_dir / "rekap_transkrip.xlsx"
+            wb.save(summary_file)
+            logger.info(f"Excel rekap berhasil dibuat: {summary_file}")
+            return summary_file
+        except Exception as e:
+            logger.error(f"Gagal membuat Excel rekap: {e}")
+            return None

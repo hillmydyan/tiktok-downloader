@@ -29,3 +29,20 @@ class FileValidator:
                 return True 
         except Exception:
             return False
+
+    @staticmethod
+    def is_valid_audio(file_path: Path) -> bool:
+        """
+        Validates if the downloaded file is a valid audio file.
+        Rules:
+        1. File exists
+        2. Size >= 5KB
+        """
+        if not file_path.exists():
+            return False
+            
+        size = file_path.stat().st_size
+        if size < 5 * 1024:  # Minimal 5KB
+            return False
+            
+        return True
