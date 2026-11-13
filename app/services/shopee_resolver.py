@@ -28,7 +28,8 @@ class ShopeeResolver:
                     "title": "Direct Shopee Video Link"
                 }
 
-            async with httpx.AsyncClient(follow_redirects=True, headers=cls.HEADERS, timeout=20.0) as client:
+            transport = httpx.AsyncHTTPTransport(local_address="0.0.0.0", retries=2)
+            async with httpx.AsyncClient(transport=transport, follow_redirects=True, headers=cls.HEADERS, timeout=20.0) as client:
                 response = await client.get(url)
                 response.raise_for_status()
                 html = response.text

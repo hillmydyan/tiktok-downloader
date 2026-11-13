@@ -149,7 +149,12 @@ class BatchManager:
         batch.status = "GENERATING_ZIP"
         db.commit()
         
-        completed_items = db.query(DownloadItem).filter(DownloadItem.batch_id == batch_id, DownloadItem.status == "SUCCESS").all()
+        completed_items = (
+            db.query(DownloadItem)
+            .filter(DownloadItem.batch_id == batch_id, DownloadItem.status == "SUCCESS")
+            .order_by(DownloadItem.row_number.asc())
+            .all()
+        )
         
         # Kumpulkan semua file hasil (video, audio, transkrip)
         files_to_zip = set()

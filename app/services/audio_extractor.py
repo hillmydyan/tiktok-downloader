@@ -1,3 +1,4 @@
+import sys
 import subprocess
 import asyncio
 from pathlib import Path
@@ -8,7 +9,7 @@ class AudioExtractor:
 
     @classmethod
     def get_ffmpeg_exe(cls) -> str:
-        if cls._ffmpeg_exe:
+        if cls._ffmpeg_exe and Path(cls._ffmpeg_exe).exists():
             return cls._ffmpeg_exe
             
         try:
@@ -31,11 +32,12 @@ class AudioExtractor:
     @classmethod
     async def extract_audio(cls, video_path: Path, output_audio_path: Path) -> Path:
         """
-        Mengekstrak audio MP3 dari file video MP4 menggunakan FFmpeg secara asinkron.
+        Mengekstrak audio MP3 dari file video MP4/media menggunakan FFmpeg secara asinkron.
+        Aman untuk GUI PyInstaller (tanpa memunculkan jendela console).
         """
         ffmpeg_exe = cls.get_ffmpeg_exe()
         if not video_path.exists():
-            raise FileNotFoundError(f"File video tidak ditemukan: {video_path}")
+            raise FileNotFoundError(f"File sumber tidak ditemukan: {video_path}")
 
         output_audio_path.parent.mkdir(parents=True, exist_ok=True)
         if output_audio_path.exists():
@@ -47,22 +49,26 @@ class AudioExtractor:
             "-i", str(video_path),
             "-vn",
             "-acodec", "libmp3lame",
-            "-q:a", "2",
+            "-q:a", "4",
             str(output_audio_path)
         ]
 
-        logger.info(f"Mengekstrak audio MP3 dari video: {video_path.name} -> {output_audio_path.name}")
+        logger.info(f"Mengekstrak audio MP3 dari media: {video_path.name} -> {output_audio_path.name}")
         
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE
-        )
-        stdout, stderr = await proc.communicate()
+        creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
-        if proc.returncode != 0:
-            err_msg = stderr.decode("utf-8", errors="replace")
-            logger.error(f"Gagal ekstrak audio FFmpeg (code {proc.returncode}): {err_msg}")
+        res = await asyncio.to_thread(
+            subprocess.run,
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=creationflags
+        )
+
+        if res.returncode != 0:
+            err_msg = res.stderr.decode("utf-8", errors="replace")
+            logger.error(f"Gagal ekstrak audio FFmpeg (code {res.returncode}): {err_msg}")
             raise RuntimeError(f"Gagal mengekstrak audio: {err_msg[:200]}")
 
         if not output_audio_path.exists() or output_audio_path.stat().st_size == 0:

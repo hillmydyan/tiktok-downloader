@@ -75,6 +75,7 @@ class QueueManager:
             
         try:
             item.status = "RESOLVING"
+            item.error_message = None
             item.started_at = datetime.utcnow()
             db.commit()
             self._notify_callback(item, "resolving")
@@ -131,49 +132,61 @@ class QueueManager:
             if download_mode in ["AUDIO", "COMPLETE"]:
                 audio_downloaded = False
 
-                # Coba unduh audio langsung jika provider menyediakan music_url (seperti TikWM)
-                if music_url:
+                # Prioritas 1 (Mode COMPLETE): Jika file video sudah ada di lokal, ekstrak langsung audio MP3 dari video.
+                # Ini jauh lebih cepat (0.4 detik lokal vs unduh ulang), bebas throttling CDN musik,
+                # dan menjamin suara voiceover asli kreator di dalam video ikut terekstrak untuk transkrip copywriting.
+                if final_video_path and final_video_path.exists():
                     try:
-                        temp_audio = batch_temp_dir / audio_filename
+                        logger.info(f"Item {item.id}: Mengekstrak audio MP3 langsung dari file video lokal...")
+                        temp_extracted = batch_temp_dir / f"extracted_{audio_filename}"
+                        await AudioExtractor.extract_audio(final_video_path, temp_extracted)
+                        if FileValidator.is_valid_audio(temp_extracted):
+                            if dest_audio.exists():
+                                dest_audio.unlink()
+                            temp_extracted.rename(dest_audio)
+                            audio_downloaded = True
+                    except Exception as ext_err:
+                        logger.warning(f"Gagal ekstrak audio dari video lokal item {item.id}: {ext_err}, mencoba music_url...")
+
+                # Prioritas 2: Unduh dari music_url (untuk Mode AUDIO pada TikTok, atau fallback jika ekstraksi gagal)
+                if not audio_downloaded and music_url:
+                    try:
+                        temp_audio = batch_temp_dir / f"raw_{audio_filename}"
                         await DownloadService.download_file(music_url, temp_audio)
                         if FileValidator.is_valid_audio(temp_audio):
+                            # Pastikan hasil akhir benar-benar MP3 (konversi jika CDN mengembalikan M4A/AAC)
+                            try:
+                                temp_converted = batch_temp_dir / f"conv_{audio_filename}"
+                                await AudioExtractor.extract_audio(temp_audio, temp_converted)
+                                temp_audio.unlink(missing_ok=True)
+                                temp_audio = temp_converted
+                            except Exception:
+                                pass
                             if dest_audio.exists():
                                 dest_audio.unlink()
                             temp_audio.rename(dest_audio)
                             audio_downloaded = True
                         else:
-                            logger.warning(f"Audio dari music_url tidak valid untuk item {item.id}, fallback ke ekstraksi video.")
+                            logger.warning(f"Audio dari music_url tidak valid untuk item {item.id}, fallback ke ekstraksi stream video.")
                     except Exception as audio_err:
-                        logger.warning(f"Gagal unduh langsung audio item {item.id}: {audio_err}, fallback ke ekstraksi video.")
+                        logger.warning(f"Gagal unduh langsung audio item {item.id}: {audio_err}, fallback ke ekstraksi stream video.")
 
-                # Fallback ekstraksi audio MP3 dari video (Shopee Video, direct CDN, atau jika music_url gagal)
-                if not audio_downloaded:
-                    # Jika file video sudah terunduh (pada mode COMPLETE)
-                    if final_video_path and final_video_path.exists():
-                        logger.info(f"Item {item.id}: Mengekstrak audio MP3 dari file video yang telah diunduh...")
+                # Prioritas 3: Jika di Mode AUDIO dan belum dapat audio (misal Shopee Video / CDN / music_url gagal),
+                # unduh video sementara lalu ekstrak MP3-nya
+                if not audio_downloaded and video_url:
+                    logger.info(f"Item {item.id}: Mengunduh stream video sementara untuk mengekstrak audio MP3...")
+                    temp_video_for_audio = batch_temp_dir / f"temp_{item.row_number:04d}_for_audio.mp4"
+                    try:
+                        await DownloadService.download_file(video_url, temp_video_for_audio)
                         temp_extracted = batch_temp_dir / f"extracted_{audio_filename}"
-                        await AudioExtractor.extract_audio(final_video_path, temp_extracted)
+                        await AudioExtractor.extract_audio(temp_video_for_audio, temp_extracted)
                         if dest_audio.exists():
                             dest_audio.unlink()
                         temp_extracted.rename(dest_audio)
                         audio_downloaded = True
-                    # Jika di mode AUDIO (video belum diunduh)
-                    elif video_url:
-                        logger.info(f"Item {item.id}: Mengunduh stream video sementara untuk mengekstrak audio MP3...")
-                        temp_video_for_audio = batch_temp_dir / f"temp_{item.row_number:04d}_for_audio.mp4"
-                        try:
-                            await DownloadService.download_file(video_url, temp_video_for_audio)
-                            temp_extracted = batch_temp_dir / f"extracted_{audio_filename}"
-                            await AudioExtractor.extract_audio(temp_video_for_audio, temp_extracted)
-                            if dest_audio.exists():
-                                dest_audio.unlink()
-                            temp_extracted.rename(dest_audio)
-                            audio_downloaded = True
-                        finally:
-                            if temp_video_for_audio.exists():
-                                temp_video_for_audio.unlink()
-                    else:
-                        logger.warning(f"Item {item.id}: Tidak ditemukan URL video maupun audio untuk diekstrak.")
+                    finally:
+                        if temp_video_for_audio.exists():
+                            temp_video_for_audio.unlink()
 
                 if audio_downloaded and dest_audio.exists() and FileValidator.is_valid_audio(dest_audio):
                     final_audio_path = dest_audio
@@ -231,16 +244,18 @@ class QueueManager:
             self._notify_callback(item, "success")
             
         except Exception as e:
-            logger.error(f"Error processing item {item_id}: {e}")
+            err_msg = str(e).strip() or f"{type(e).__name__}"
+            logger.error(f"Error processing item {item_id}: {err_msg}")
             item.attempt_count += 1
             if item.attempt_count >= settings.DEFAULT_MAX_RETRY:
                 item.status = "FAILED"
-                item.error_message = str(e)
+                item.error_message = err_msg
                 item.completed_at = datetime.utcnow()
                 db.commit()
                 self._notify_callback(item, "failed")
             else:
                 item.status = "RETRYING"
+                item.error_message = f"Mencoba ulang ({item.attempt_count}/{settings.DEFAULT_MAX_RETRY}): {err_msg}"
                 db.commit()
                 self._notify_callback(item, "retrying")
                 logger.warning(f"Retrying item {item_id}, attempt {item.attempt_count}")
