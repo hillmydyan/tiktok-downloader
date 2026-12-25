@@ -4,7 +4,7 @@ from pathlib import Path
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, 
     QFileDialog, QMessageBox, QProgressBar, QLineEdit, QFrame, QGroupBox, QPlainTextEdit, 
-    QGridLayout, QRadioButton, QButtonGroup, QDialog, QCheckBox, QStackedWidget
+    QGridLayout, QRadioButton, QButtonGroup, QDialog, QCheckBox, QStackedWidget, QComboBox
 )
 from PySide6.QtCore import Qt, QThread, Signal, QTimer
 from PySide6.QtGui import QFont, QIcon, QColor, QCursor
@@ -19,28 +19,46 @@ from app.config import settings
 from app.ui.svg_icons import get_svg_icon, get_svg_pixmap
 
 class ApiTestWorker(QThread):
-    result_signal = Signal(bool, str)
+    result_signal = Signal(bool, str, list)
 
-    def __init__(self, key: str):
+    def __init__(self, key: str, provider: str = "AUTO", base_url: str = "", model: str = ""):
         super().__init__()
         self.key = key
+        self.provider = provider
+        self.base_url = base_url
+        self.model = model
 
     def run(self):
+        loop = asyncio.new_event_loop()
         try:
-            loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
-            ok, msg = loop.run_until_complete(TranscriptionService.test_api_key(self.key))
-            self.result_signal.emit(ok, msg)
+            ok, msg = loop.run_until_complete(
+                TranscriptionService.test_api_key(
+                    self.key,
+                    provider=self.provider,
+                    base_url=self.base_url,
+                    model=self.model,
+                )
+            )
+            models = []
+            active = SettingsService.resolve_active_provider(api_key=self.key, provider=self.provider)
+            if ok and active == "9ROUTER":
+                ok_m, models, _ = loop.run_until_complete(
+                    TranscriptionService.fetch_nine_router_models(self.key, base_url=self.base_url)
+                )
+                if not ok_m:
+                    models = []
+            self.result_signal.emit(ok, msg, models)
         except Exception as e:
-            self.result_signal.emit(False, str(e))
+            self.result_signal.emit(False, str(e), [])
         finally:
             loop.close()
 
 class SettingsDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Pengaturan API Gemini (Transkripsi)")
-        self.resize(520, 340)
+        self.setWindowTitle("Pengaturan API Transkripsi (9Router / Gemini)")
+        self.resize(560, 480)
         self.setStyleSheet("""
             QDialog {
                 background-color: #0f172a;
@@ -50,13 +68,18 @@ class SettingsDialog(QDialog):
                 color: #e2e8f0;
                 font-family: 'Segoe UI', sans-serif;
             }
-            QLineEdit {
+            QLineEdit, QComboBox {
                 background-color: #1e293b;
                 border: 1px solid #334155;
                 border-radius: 6px;
-                padding: 10px;
+                padding: 9px 10px;
                 color: #f8fafc;
                 font-size: 13px;
+            }
+            QComboBox QAbstractItemView {
+                background-color: #1e293b;
+                color: #f8fafc;
+                selection-background-color: #0284c7;
             }
             QPushButton {
                 background-color: #334155;
@@ -78,35 +101,84 @@ class SettingsDialog(QDialog):
         """)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(25, 25, 25, 25)
-        layout.setSpacing(15)
+        layout.setContentsMargins(25, 22, 25, 22)
+        layout.setSpacing(10)
 
-        title = QLabel("Konfigurasi Google Gemini API")
+        title = QLabel("Konfigurasi API Transkripsi (9Router / Gemini)")
         title.setStyleSheet("font-size: 18px; font-weight: bold; color: #ffffff;")
         layout.addWidget(title)
 
         desc = QLabel(
-            "API Key digunakan untuk transkrip audio ke teks otomatis (TikTok & Shopee Video).\n"
-            "Dapatkan API Key gratis di: https://aistudio.google.com/"
+            "Mendukung Gateway 9Router (key sk-...) maupun Google Gemini Direct (key AIzaSy...).\n"
+            "Untuk 9Router lokal, jalankan 9router lalu arahkan Endpoint ke http://localhost:20128/v1 (atau IP server/LAN)."
         )
         desc.setStyleSheet("color: #94a3b8; font-size: 12px; line-height: 1.4;")
+        desc.setWordWrap(True)
         layout.addWidget(desc)
 
-        lbl_key = QLabel("Gemini API Key:")
-        lbl_key.setStyleSheet("font-weight: bold; font-size: 13px; margin-top: 5px;")
+        lbl_provider = QLabel("Provider API:")
+        lbl_provider.setStyleSheet("font-weight: bold; font-size: 13px; margin-top: 4px;")
+        layout.addWidget(lbl_provider)
+
+        self.combo_provider = QComboBox()
+        self.combo_provider.addItem("Auto (Deteksi Otomatis dari Key)", "AUTO")
+        self.combo_provider.addItem("9Router / OpenAI-Compatible (sk-...)", "9ROUTER")
+        self.combo_provider.addItem("Google Gemini Direct (AIzaSy...)", "GEMINI")
+        saved_provider = SettingsService.get_api_provider()
+        idx_prov = self.combo_provider.findData(saved_provider)
+        if idx_prov >= 0:
+            self.combo_provider.setCurrentIndex(idx_prov)
+        self.combo_provider.currentIndexChanged.connect(self._update_field_visibility)
+        layout.addWidget(self.combo_provider)
+
+        lbl_key = QLabel("API Key:")
+        lbl_key.setStyleSheet("font-weight: bold; font-size: 13px; margin-top: 4px;")
         layout.addWidget(lbl_key)
 
         self.input_key = QLineEdit()
-        self.input_key.setPlaceholderText("Tempel (paste) AIzaSy... di sini")
+        self.input_key.setPlaceholderText("Tempel key 9Router (sk-...) atau Gemini (AIzaSy...)")
         current_key = SettingsService.get_gemini_api_key()
         self.input_key.setText(current_key)
         self.input_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.input_key.textChanged.connect(self._update_field_visibility)
         layout.addWidget(self.input_key)
 
         self.chk_show = QCheckBox("Tampilkan API Key")
         self.chk_show.setStyleSheet("color: #94a3b8; font-size: 12px;")
         self.chk_show.toggled.connect(self.toggle_show_key)
         layout.addWidget(self.chk_show)
+
+        # Bagian khusus 9Router (Endpoint URL & Model)
+        self.router_group = QWidget()
+        router_layout = QVBoxLayout(self.router_group)
+        router_layout.setContentsMargins(0, 4, 0, 0)
+        router_layout.setSpacing(6)
+
+        lbl_url = QLabel("Base URL 9Router:")
+        lbl_url.setStyleSheet("font-weight: bold; font-size: 13px;")
+        router_layout.addWidget(lbl_url)
+
+        self.input_base_url = QLineEdit()
+        self.input_base_url.setPlaceholderText("http://localhost:20128/v1")
+        self.input_base_url.setText(SettingsService.get_nine_router_base_url())
+        router_layout.addWidget(self.input_base_url)
+
+        lbl_model = QLabel("Model 9Router (Opsional — Kosongkan untuk Auto-Pilih):")
+        lbl_model.setStyleSheet("font-weight: bold; font-size: 13px; margin-top: 4px;")
+        router_layout.addWidget(lbl_model)
+
+        self.combo_model = QComboBox()
+        self.combo_model.setEditable(True)
+        self.combo_model.lineEdit().setPlaceholderText("Auto (misal: gemini/gemini-2.5-flash atau whisper-1)")
+        saved_model = SettingsService.get_nine_router_model()
+        if saved_model:
+            self.combo_model.addItem(saved_model)
+            self.combo_model.setCurrentText(saved_model)
+        else:
+            self.combo_model.setEditText("")
+        router_layout.addWidget(self.combo_model)
+
+        layout.addWidget(self.router_group)
 
         self.lbl_status = QLabel("")
         self.lbl_status.setStyleSheet("font-size: 12px; padding: 4px;")
@@ -136,6 +208,13 @@ class SettingsDialog(QDialog):
         layout.addLayout(btn_layout)
 
         self.test_worker = None
+        self._update_field_visibility()
+
+    def _update_field_visibility(self):
+        provider = self.combo_provider.currentData()
+        key = self.input_key.text().strip()
+        resolved = SettingsService.resolve_active_provider(api_key=key, provider=provider)
+        self.router_group.setVisible(resolved == "9ROUTER")
 
     def toggle_show_key(self, checked):
         if checked:
@@ -150,27 +229,48 @@ class SettingsDialog(QDialog):
             self.lbl_status.setStyleSheet("color: #f87171;")
             return
 
+        provider = self.combo_provider.currentData()
+        base_url = self.input_base_url.text().strip()
+        model = self.combo_model.currentText().strip()
+        resolved = SettingsService.resolve_active_provider(api_key=key, provider=provider)
+
         self.btn_test.setEnabled(False)
-        self.lbl_status.setText("Menguji koneksi ke Google Gemini...")
+        target_name = "9Router" if resolved == "9ROUTER" else "Google Gemini"
+        self.lbl_status.setText(f"Menguji koneksi ke {target_name}...")
         self.lbl_status.setStyleSheet("color: #fbbf24;")
 
-        self.test_worker = ApiTestWorker(key)
+        self.test_worker = ApiTestWorker(key, provider=provider, base_url=base_url, model=model)
         self.test_worker.result_signal.connect(self.on_test_result)
         self.test_worker.start()
 
-    def on_test_result(self, ok: bool, msg: str):
+    def on_test_result(self, ok: bool, msg: str, models: list):
         self.btn_test.setEnabled(True)
         if ok:
             self.lbl_status.setText(msg)
             self.lbl_status.setStyleSheet("color: #34d399; font-weight: bold;")
+            if models:
+                current_text = self.combo_model.currentText().strip()
+                self.combo_model.clear()
+                self.combo_model.addItem("")
+                for m in models:
+                    self.combo_model.addItem(m)
+                self.combo_model.setEditText(current_text)
         else:
             self.lbl_status.setText(msg)
             self.lbl_status.setStyleSheet("color: #f87171; font-weight: bold;")
 
     def save_key(self):
         key = self.input_key.text().strip()
+        provider = self.combo_provider.currentData()
+        base_url = self.input_base_url.text().strip()
+        model = self.combo_model.currentText().strip()
+
         SettingsService.set_gemini_api_key(key)
-        QMessageBox.information(self, "Sukses", "Gemini API Key berhasil disimpan!")
+        SettingsService.set_api_provider(provider)
+        SettingsService.set_nine_router_base_url(base_url)
+        SettingsService.set_nine_router_model(model)
+        SettingsService.set_setting("api_key_initialized", "1")
+        QMessageBox.information(self, "Sukses", "Pengaturan API berhasil disimpan!")
         self.accept()
 
 class BatchWorker(QThread):
@@ -533,49 +633,61 @@ class MainWindow(QMainWindow):
         header_layout.addStretch()
 
         # Settings Box Workspace
-        settings_box = QFrame()
-        settings_box.setStyleSheet("background-color: #1e293b; border-radius: 8px; border: 1px solid #334155; padding: 6px;")
-        sb_layout = QHBoxLayout(settings_box)
+        self.ws_settings_box = QFrame()
+        self.ws_settings_box.setStyleSheet("background-color: #1e293b; border-radius: 8px; border: 1px solid #334155; padding: 6px;")
+        sb_layout = QHBoxLayout(self.ws_settings_box)
         sb_layout.setContentsMargins(10, 5, 10, 5)
-        self.api_badge = QLabel("API Gemini: ...")
+        self.api_badge = QLabel("Mode: Tanpa API")
         self.api_badge.setStyleSheet("font-size: 11px; font-weight: bold; border: none;")
-        btn_open_settings = QPushButton("Pengaturan API")
-        btn_open_settings.setIcon(get_svg_icon("settings", 14, "#94a3b8"))
-        btn_open_settings.setStyleSheet("background-color: #0f172a; font-size: 11px; padding: 6px 12px; border: 1px solid #334155;")
-        btn_open_settings.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_open_settings.clicked.connect(self.open_settings)
+        self.btn_open_settings = QPushButton("Pengaturan API")
+        self.btn_open_settings.setIcon(get_svg_icon("settings", 14, "#94a3b8"))
+        self.btn_open_settings.setStyleSheet("background-color: #0f172a; font-size: 11px; padding: 6px 12px; border: 1px solid #334155;")
+        self.btn_open_settings.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_open_settings.clicked.connect(self.open_settings)
         sb_layout.addWidget(self.api_badge)
         sb_layout.addSpacing(10)
-        sb_layout.addWidget(btn_open_settings)
-        header_layout.addWidget(settings_box)
+        sb_layout.addWidget(self.btn_open_settings)
+        header_layout.addWidget(self.ws_settings_box)
 
         main_layout.addLayout(header_layout)
 
         # Mode Selection Group
         mode_group = QGroupBox("PILIHAN MODE DOWNLOAD")
-        mode_layout = QHBoxLayout(mode_group)
+        mode_layout = QGridLayout(mode_group)
         mode_layout.setContentsMargins(20, 16, 20, 12)
-        mode_layout.setSpacing(25)
+        mode_layout.setHorizontalSpacing(30)
+        mode_layout.setVerticalSpacing(10)
 
-        self.radio_video = QRadioButton("Video Saja (.mp4)")
-        self.radio_video.setIcon(get_svg_icon("video", 16, "#94a3b8"))
-        self.radio_audio = QRadioButton("Sound Saja (.mp3)")
-        self.radio_audio.setIcon(get_svg_icon("music", 16, "#94a3b8"))
-        self.radio_complete = QRadioButton("Lengkap (Video + Sound + Transkrip)")
+        self.radio_video = QRadioButton("Video Saja (.mp4) — Tanpa API")
+        self.radio_video.setIcon(get_svg_icon("video", 16, "#34d399"))
+        self.radio_audio = QRadioButton("Sound Saja (.mp3) — Tanpa API")
+        self.radio_audio.setIcon(get_svg_icon("music", 16, "#34d399"))
+        self.radio_script = QRadioButton("Script Saja (Tanpa Simpan Video) — Wajib API")
+        self.radio_script.setIcon(get_svg_icon("document", 16, "#38bdf8"))
+        self.radio_complete = QRadioButton("Lengkap (Video + Sound + Script) — Wajib API")
         self.radio_complete.setIcon(get_svg_icon("document", 16, "#38bdf8"))
 
         saved_mode = SettingsService.get_download_mode()
-        if saved_mode == "VIDEO":
-            self.radio_video.setChecked(True)
-        elif saved_mode == "AUDIO":
+        has_api_key = bool(SettingsService.get_gemini_api_key())
+        if saved_mode == "AUDIO":
             self.radio_audio.setChecked(True)
-        else:
+        elif saved_mode == "SCRIPT" and has_api_key:
+            self.radio_script.setChecked(True)
+        elif saved_mode == "COMPLETE" and has_api_key:
             self.radio_complete.setChecked(True)
+        else:
+            self.radio_video.setChecked(True)
 
-        mode_layout.addWidget(self.radio_video)
-        mode_layout.addWidget(self.radio_audio)
-        mode_layout.addWidget(self.radio_complete)
-        mode_layout.addStretch()
+        self.radio_video.toggled.connect(self.on_mode_changed)
+        self.radio_audio.toggled.connect(self.on_mode_changed)
+        self.radio_script.toggled.connect(self.on_mode_changed)
+        self.radio_complete.toggled.connect(self.on_mode_changed)
+
+        mode_layout.addWidget(self.radio_video, 0, 0)
+        mode_layout.addWidget(self.radio_audio, 0, 1)
+        mode_layout.addWidget(self.radio_script, 1, 0)
+        mode_layout.addWidget(self.radio_complete, 1, 1)
+        mode_layout.setColumnStretch(2, 1)
         main_layout.addWidget(mode_group)
 
         # Input Section (Single Link & Excel)
@@ -707,10 +819,12 @@ class MainWindow(QMainWindow):
         log_container.addWidget(self.log_text)
         bottom_layout.addLayout(log_container, stretch=1)
 
-        # Right Column: Transcript Preview (for Copywriters)
-        preview_container = QVBoxLayout()
+        # Right Column: Transcript Preview (for Copywriters - only shown in COMPLETE mode)
+        self.preview_widget = QWidget()
+        preview_container = QVBoxLayout(self.preview_widget)
+        preview_container.setContentsMargins(0, 0, 0, 0)
         preview_header = QHBoxLayout()
-        self.preview_title = QLabel("PREVIEW TRANSKRIP TERAKHIR")
+        self.preview_title = QLabel("PREVIEW SCRIPT / TRANSKRIP TERAKHIR")
         self.preview_title.setStyleSheet("font-weight: bold; color: #38bdf8; font-size: 11px;")
         
         self.btn_copy_transcript = QPushButton("Salin Teks")
@@ -726,10 +840,10 @@ class MainWindow(QMainWindow):
 
         self.transcript_preview = QPlainTextEdit()
         self.transcript_preview.setReadOnly(True)
-        self.transcript_preview.setPlaceholderText("Hasil transkrip copywriting akan muncul di sini secara otomatis...")
+        self.transcript_preview.setPlaceholderText("Hasil script / transkrip copywriting akan muncul di sini secara otomatis...")
         self.transcript_preview.setStyleSheet("color: #f8fafc; font-size: 12px; line-height: 1.4;")
         preview_container.addWidget(self.transcript_preview)
-        bottom_layout.addLayout(preview_container, stretch=1)
+        bottom_layout.addWidget(self.preview_widget, stretch=1)
 
         main_layout.addLayout(bottom_layout, stretch=1)
 
@@ -809,16 +923,38 @@ class MainWindow(QMainWindow):
     def go_to_home(self):
         self.stacked_widget.setCurrentIndex(0)
 
+    def on_mode_changed(self):
+        self.update_api_status()
+
     def update_api_status(self):
         key = SettingsService.get_gemini_api_key()
-        text = "API Gemini: Aktif" if key else "API Gemini: Belum Diatur"
-        color = "#34d399" if key else "#fbbf24"
-        style = f"color: {color}; font-weight: bold; font-size: 11px;"
-        
-        self.api_badge.setText(text)
-        self.api_badge.setStyleSheet(style)
-        self.home_api_badge.setText(text)
-        self.home_api_badge.setStyleSheet(style)
+        active_provider = SettingsService.resolve_active_provider(api_key=key)
+        provider_label = "9Router" if active_provider == "9ROUTER" else "Gemini"
+
+        home_text = f"API {provider_label}: Aktif" if key else "API Transkrip: Opsional (Khusus Script)"
+        home_color = "#34d399" if key else "#94a3b8"
+        self.home_api_badge.setText(home_text)
+        self.home_api_badge.setStyleSheet(f"color: {home_color}; font-weight: bold; font-size: 11px;")
+
+        mode = self.get_selected_mode()
+        if mode in ["VIDEO", "AUDIO"]:
+            # Mode Video / Audio saja: Tidak butuh API sama sekali
+            self.api_badge.setText("Mode Tanpa API (Langsung Download)")
+            self.api_badge.setStyleSheet("color: #34d399; font-weight: bold; font-size: 11px;")
+            self.btn_open_settings.setVisible(False)
+            if hasattr(self, "preview_widget"):
+                self.preview_widget.setVisible(False)
+        else:
+            # Mode SCRIPT / COMPLETE (dengan Script/Transkrip): Wajib menggunakan API Key
+            self.btn_open_settings.setVisible(True)
+            if hasattr(self, "preview_widget"):
+                self.preview_widget.setVisible(True)
+            if key:
+                self.api_badge.setText(f"API {provider_label}: Aktif (Siap Transkrip)")
+                self.api_badge.setStyleSheet("color: #34d399; font-weight: bold; font-size: 11px;")
+            else:
+                self.api_badge.setText("API Transkrip: Wajib Diisi!")
+                self.api_badge.setStyleSheet("color: #f87171; font-weight: bold; font-size: 11px;")
 
     def open_settings(self):
         dlg = SettingsDialog(self)
@@ -853,6 +989,8 @@ class MainWindow(QMainWindow):
             return "VIDEO"
         elif self.radio_audio.isChecked():
             return "AUDIO"
+        elif self.radio_script.isChecked():
+            return "SCRIPT"
         else:
             return "COMPLETE"
 
@@ -876,22 +1014,27 @@ class MainWindow(QMainWindow):
         mode = self.get_selected_mode()
         SettingsService.set_download_mode(mode)
         
-        # Cek API Key jika mode COMPLETE
-        if mode == "COMPLETE":
+        # Hanya wajib cek API Key jika user memilih mode dengan Script/Transkrip (COMPLETE atau SCRIPT).
+        # Untuk mode VIDEO atau AUDIO, langsung jalan tanpa API sama sekali.
+        if mode in ["COMPLETE", "SCRIPT"]:
             key = SettingsService.get_gemini_api_key()
             if not key:
-                reply = QMessageBox.question(
+                mode_label = "Script Saja (Tanpa Simpan Video)" if mode == "SCRIPT" else "Lengkap (Video + Sound + Script)"
+                reply = QMessageBox.warning(
                     self, 
-                    "API Key Belum Diatur", 
-                    "Anda memilih mode 'Lengkap (dengan Transkrip)', tetapi API Key Gemini belum diatur.\n\n"
-                    "Apakah Anda ingin memasukkan API Key sekarang?\n"
-                    "(Jika pilih 'No', download tetap berjalan tetapi tanpa transkrip teks)",
+                    "Wajib API Key untuk Fitur Script / Transkrip", 
+                    f"Anda memilih mode '{mode_label}'.\n"
+                    "Fitur pembuatan script/transkrip wajib menggunakan API Key (9Router atau Gemini).\n\n"
+                    "• Klik 'Yes' untuk memasukkan API Key sekarang.\n"
+                    "• Klik 'No' jika batal (Anda bisa pilih mode 'Video Saja' atau 'Sound Saja' untuk download langsung tanpa API).",
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
                 )
                 if reply == QMessageBox.StandardButton.Yes:
                     self.open_settings()
                     if not SettingsService.get_gemini_api_key():
                         return
+                else:
+                    return
 
         url = self.single_url_input.text().strip()
         manager = BatchManager()
@@ -946,10 +1089,14 @@ class MainWindow(QMainWindow):
         if event_type == "resolving":
             self.log("RESOLVE", f"Item #{row}: Mengambil link media & metadata...")
         elif event_type == "downloading":
-            self.log("DOWNLOAD", f"Item #{row}: Mengunduh file media ({short_title})...")
+            if self.get_selected_mode() == "SCRIPT":
+                self.log("AUDIO-TEMP", f"Item #{row}: Mengambil audio sementara untuk transkripsi ({short_title})...")
+            else:
+                self.log("DOWNLOAD", f"Item #{row}: Mengunduh file media ({short_title})...")
         elif event_type == "transcribing":
-            self.log("AI-STT", f"Item #{row}: Mengirim audio ke Gemini untuk transkripsi teks...")
-            self.status_text.setText(f"Sedang mentranskrip audio item #{row} via Gemini...")
+            provider_label = "9Router" if SettingsService.resolve_active_provider() == "9ROUTER" else "Gemini"
+            self.log("AI-STT", f"Item #{row}: Mengirim audio ke {provider_label} untuk transkripsi teks...")
+            self.status_text.setText(f"Sedang mentranskrip audio item #{row} via {provider_label}...")
         elif event_type == "success":
             self.log("SUKSES", f"Item #{row} selesai diproses.")
             err_msg = data.get("error_message", "")

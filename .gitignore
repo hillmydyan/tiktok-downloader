@@ -1,5 +1,6 @@
 # Environments
 venv/
+venv_mac/
 env/
 .env
 
@@ -13,13 +14,15 @@ build/
 dist/
 *.spec
 
-# IDEs
+# IDEs & OS
 .idea/
 .vscode/
+.DS_Store
 
 # Logs and Databases
 logs/
 *.log
+*.db
 *.sqlite3
 
 # Template files

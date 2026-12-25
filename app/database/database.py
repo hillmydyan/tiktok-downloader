@@ -45,6 +45,14 @@ def init_db():
             if col_name not in item_cols:
                 cursor.execute(f"ALTER TABLE download_items ADD COLUMN {col_name} {col_type}")
                 logger.info(f"Migrasi DB: Kolom '{col_name}' berhasil ditambahkan ke tabel download_items.")
+
+        # Pastikan default provider & base URL 9Router tersedia (tanpa menyimpan API key rahasia di kode)
+        cursor.execute("SELECT value FROM settings WHERE key = 'api_provider'")
+        if not cursor.fetchone():
+            cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('api_provider', 'AUTO')")
+        cursor.execute("SELECT value FROM settings WHERE key = 'nine_router_base_url'")
+        if not cursor.fetchone():
+            cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('nine_router_base_url', 'http://localhost:20128/v1')")
                 
         conn.commit()
         conn.close()

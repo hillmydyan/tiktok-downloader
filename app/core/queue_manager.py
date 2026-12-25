@@ -74,19 +74,6 @@ class QueueManager:
             return
             
         try:
-            item.status = "RESOLVING"
-            item.error_message = None
-            item.started_at = datetime.utcnow()
-            db.commit()
-            self._notify_callback(item, "resolving")
-            
-            # 1. Resolve Media URL (TikTok atau Shopee)
-            resolved = await MediaResolver.resolve_full(item.source_url, platform=item.platform)
-            item.platform = resolved.get("platform", item.platform or "TIKTOK")
-            item.video_title = resolved.get("title", "")
-            video_url = resolved.get("video_url")
-            music_url = resolved.get("music_url")
-            
             batch = db.query(Batch).filter(Batch.id == item.batch_id).first()
             download_mode = (batch.download_mode or "COMPLETE").upper() if batch else "COMPLETE"
             
@@ -94,6 +81,45 @@ class QueueManager:
             batch_completed_dir = settings.BATCHES_DIR / batch.batch_code / "completed"
             batch_temp_dir.mkdir(parents=True, exist_ok=True)
             batch_completed_dir.mkdir(parents=True, exist_ok=True)
+
+            audio_filename = f"{item.row_number:04d}_audio.mp3"
+            dest_audio = batch_completed_dir / audio_filename
+            video_filename = f"{item.row_number:04d}_video.mp4"
+            dest_video = batch_completed_dir / video_filename
+            txt_filename = f"{item.row_number:04d}_transkrip.txt"
+            dest_txt = batch_completed_dir / txt_filename
+
+            has_valid_video = dest_video.exists() and FileValidator.is_valid_video(dest_video)
+            has_valid_audio = dest_audio.exists() and FileValidator.is_valid_audio(dest_audio)
+            temp_stt_source = batch_temp_dir / f"stt_source_{item.row_number:04d}.mp3"
+            has_temp_stt = temp_stt_source.exists() and FileValidator.is_valid_audio(temp_stt_source)
+
+            need_resolve = True
+            if download_mode == "VIDEO" and has_valid_video:
+                need_resolve = False
+            elif download_mode == "AUDIO" and has_valid_audio:
+                need_resolve = False
+            elif download_mode == "COMPLETE" and has_valid_video and has_valid_audio:
+                need_resolve = False
+            elif download_mode == "SCRIPT" and has_temp_stt:
+                need_resolve = False
+
+            video_url = None
+            music_url = None
+
+            if need_resolve:
+                item.status = "RESOLVING"
+                item.error_message = None
+                item.started_at = datetime.utcnow()
+                db.commit()
+                self._notify_callback(item, "resolving")
+                
+                # 1. Resolve Media URL (TikTok atau Shopee)
+                resolved = await MediaResolver.resolve_full(item.source_url, platform=item.platform)
+                item.platform = resolved.get("platform", item.platform or "TIKTOK")
+                item.video_title = resolved.get("title", "") or item.video_title or ""
+                video_url = resolved.get("video_url")
+                music_url = resolved.get("music_url")
             
             item.status = "DOWNLOADING"
             db.commit()
@@ -105,37 +131,38 @@ class QueueManager:
             transcript_text = None
             
             # 2. Download sesuai Mode
-            audio_filename = f"{item.row_number:04d}_audio.mp3"
-            dest_audio = batch_completed_dir / audio_filename
 
             # 2.1 Download Video (jika Mode VIDEO atau COMPLETE)
             if download_mode in ["VIDEO", "COMPLETE"]:
-                if not video_url:
-                    raise ValueError("URL video MP4 tidak ditemukan.")
-                video_filename = f"{item.row_number:04d}_video.mp4"
-                temp_video = batch_temp_dir / video_filename
-                await DownloadService.download_file(video_url, temp_video)
-                
-                if not FileValidator.is_valid_video(temp_video):
-                    raise ValueError("File video rusak atau tidak valid.")
-                
-                dest_video = batch_completed_dir / video_filename
-                if dest_video.exists():
-                    dest_video.unlink()
-                temp_video.rename(dest_video)
-                final_video_path = dest_video
+                if has_valid_video:
+                    logger.info(f"Item {item.id}: Menggunakan file video lokal yang sudah terunduh ({dest_video.name})")
+                    final_video_path = dest_video
+                else:
+                    if not video_url:
+                        raise ValueError("URL video MP4 tidak ditemukan.")
+                    temp_video = batch_temp_dir / video_filename
+                    await DownloadService.download_file(video_url, temp_video)
+                    
+                    if not FileValidator.is_valid_video(temp_video):
+                        raise ValueError("File video rusak atau tidak valid.")
+                    
+                    if dest_video.exists():
+                        dest_video.unlink()
+                    temp_video.rename(dest_video)
+                    final_video_path = dest_video
+
                 item.video_path = str(dest_video)
                 item.final_path = str(dest_video)
                 item.filename = video_filename
                 
             # 2.2 Download atau Ekstrak Audio (jika Mode AUDIO atau COMPLETE)
             if download_mode in ["AUDIO", "COMPLETE"]:
-                audio_downloaded = False
+                audio_downloaded = dest_audio.exists() and FileValidator.is_valid_audio(dest_audio)
 
                 # Prioritas 1 (Mode COMPLETE): Jika file video sudah ada di lokal, ekstrak langsung audio MP3 dari video.
                 # Ini jauh lebih cepat (0.4 detik lokal vs unduh ulang), bebas throttling CDN musik,
                 # dan menjamin suara voiceover asli kreator di dalam video ikut terekstrak untuk transkrip copywriting.
-                if final_video_path and final_video_path.exists():
+                if not audio_downloaded and final_video_path and final_video_path.exists():
                     try:
                         logger.info(f"Item {item.id}: Mengekstrak audio MP3 langsung dari file video lokal...")
                         temp_extracted = batch_temp_dir / f"extracted_{audio_filename}"
@@ -198,22 +225,47 @@ class QueueManager:
                     if download_mode == "AUDIO":
                         raise ValueError("Gagal mendapatkan maupun mengekstrak file audio untuk item ini.")
 
-            # 3. Transkripsi jika Mode == COMPLETE
-            if download_mode == "COMPLETE":
+            # 2.3 Mode SCRIPT SAJA: Ambil audio ringan sementara tanpa menyimpan file video/audio permanen
+            if download_mode == "SCRIPT" and not has_temp_stt:
+                if video_url:
+                    temp_vid_stt = batch_temp_dir / f"temp_{item.row_number:04d}_for_stt.mp4"
+                    try:
+                        logger.info(f"Item {item.id}: Mengambil stream audio sementara untuk transkripsi (tanpa menyimpan video)...")
+                        await DownloadService.download_file(video_url, temp_vid_stt)
+                        await AudioExtractor.extract_audio_for_stt(temp_vid_stt, temp_stt_source)
+                        has_temp_stt = temp_stt_source.exists() and FileValidator.is_valid_audio(temp_stt_source)
+                    except Exception as vid_stt_err:
+                        logger.warning(f"Gagal ekstrak audio STT dari stream video item {item.id}: {vid_stt_err}")
+                    finally:
+                        if temp_vid_stt.exists():
+                            temp_vid_stt.unlink(missing_ok=True)
+
+                if not has_temp_stt and music_url:
+                    temp_aud_stt = batch_temp_dir / f"temp_{item.row_number:04d}_raw_stt.mp3"
+                    try:
+                        await DownloadService.download_file(music_url, temp_aud_stt)
+                        await AudioExtractor.extract_audio_for_stt(temp_aud_stt, temp_stt_source)
+                        has_temp_stt = temp_stt_source.exists() and FileValidator.is_valid_audio(temp_stt_source)
+                    finally:
+                        if temp_aud_stt.exists():
+                            temp_aud_stt.unlink(missing_ok=True)
+
+                if not has_temp_stt:
+                    raise ValueError("Gagal mengambil stream audio untuk membuat script transkrip.")
+
+            # 3. Transkripsi jika Mode == COMPLETE atau SCRIPT
+            if download_mode in ["COMPLETE", "SCRIPT"]:
                 item.status = "TRANSCRIBING"
                 db.commit()
                 self._notify_callback(item, "transcribing")
                 
-                # Gunakan file audio untuk transkrip (lebih hemat bandwidth dibanding video)
-                target_audio_for_stt = final_audio_path or final_video_path
+                target_audio_for_stt = temp_stt_source if download_mode == "SCRIPT" else (final_audio_path or final_video_path)
                 if target_audio_for_stt and target_audio_for_stt.exists():
                     try:
                         transcript_text = await TranscriptionService.transcribe_audio(target_audio_for_stt)
                         item.transcript_text = transcript_text
                         
                         # Simpan ke file .txt
-                        txt_filename = f"{item.row_number:04d}_transkrip.txt"
-                        dest_txt = batch_completed_dir / txt_filename
                         with open(dest_txt, "w", encoding="utf-8") as f:
                             f.write(f"JUDUL : {item.video_title or 'Tanpa Judul'}\n")
                             f.write(f"SUMBER: {item.source_url}\n")
@@ -224,12 +276,32 @@ class QueueManager:
                             
                         final_transcript_path = dest_txt
                         item.transcript_path = str(dest_txt)
+                        if download_mode == "SCRIPT":
+                            item.video_path = None
+                            item.audio_path = None
+                            item.final_path = str(dest_txt)
+                            item.filename = txt_filename
                         logger.info(f"File transkrip disimpan: {dest_txt.name}")
+
+                        # Hapus file temp STT setelah transkripsi sukses
+                        if download_mode == "SCRIPT" and temp_stt_source.exists():
+                            temp_stt_source.unlink(missing_ok=True)
                     except Exception as stt_err:
                         logger.error(f"Gagal transkrip untuk item {item.id}: {stt_err}")
+                        err_lower = str(stt_err).lower()
+                        if item.attempt_count + 1 < settings.DEFAULT_MAX_RETRY and (
+                            "429" in err_lower or "timeout" in err_lower or "503" in err_lower or "kuota" in err_lower
+                        ):
+                            raise RuntimeError(f"Transkripsi tertunda ({stt_err})") from stt_err
+                        if download_mode == "SCRIPT":
+                            # Di mode SCRIPT saja, gagal transkrip berarti item gagal (bukan sukses tanpa hasil)
+                            if temp_stt_source.exists():
+                                temp_stt_source.unlink(missing_ok=True)
+                            raise RuntimeError(f"Gagal membuat script transkrip: {stt_err}") from stt_err
                         item.error_message = f"Transkrip dilewati: {str(stt_err)}"
-                        # Jika video/audio sudah ada, proses tetap dianggap sukses unduh
                 else:
+                    if download_mode == "SCRIPT":
+                        raise ValueError("Audio untuk transkripsi script tidak ditemukan.")
                     logger.warning(f"Tidak ada media audio yang bisa ditranskrip untuk item {item.id}")
 
             # 4. Finalisasi item
@@ -248,6 +320,8 @@ class QueueManager:
             logger.error(f"Error processing item {item_id}: {err_msg}")
             item.attempt_count += 1
             if item.attempt_count >= settings.DEFAULT_MAX_RETRY:
+                if temp_stt_source.exists():
+                    temp_stt_source.unlink(missing_ok=True)
                 item.status = "FAILED"
                 item.error_message = err_msg
                 item.completed_at = datetime.utcnow()

@@ -19,7 +19,7 @@ class BatchManager:
         self.queue_manager = QueueManager(item_callback=item_callback)
         self._current_batch_id = None
         
-    def create_batch_from_excel(self, file_path: str, download_mode: str = "COMPLETE", platform: str = "TIKTOK") -> Batch:
+    def create_batch_from_excel(self, file_path: str, download_mode: str = "VIDEO", platform: str = "TIKTOK") -> Batch:
         db = SessionLocal()
         items, summary = ExcelService.parse_and_validate(file_path, platform=platform)
         
@@ -56,7 +56,7 @@ class BatchManager:
         db.close()
         return batch
         
-    def create_batch_from_single_url(self, url: str, download_mode: str = "COMPLETE", platform: str = "TIKTOK") -> Batch:
+    def create_batch_from_single_url(self, url: str, download_mode: str = "VIDEO", platform: str = "TIKTOK") -> Batch:
         db = SessionLocal()
         
         batch_code = f"batch_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
@@ -163,14 +163,16 @@ class BatchManager:
                 if p and Path(p).exists():
                     files_to_zip.add(Path(p))
                     
-        # Buat file Excel Rekap Transkrip jika batch memiliki transkrip atau banyak item
+        # Buat file Excel Rekap Transkrip jika mode COMPLETE atau SCRIPT (menggunakan fitur Script/Transkrip)
         batch_completed_dir = settings.BATCHES_DIR / batch.batch_code / "completed"
         batch_completed_dir.mkdir(parents=True, exist_ok=True)
-        summary_excel_path = self._generate_excel_summary(batch_completed_dir, completed_items, batch.download_mode)
-        if summary_excel_path and summary_excel_path.exists():
-            files_to_zip.add(summary_excel_path)
+        if (batch.download_mode or "").upper() in ["COMPLETE", "SCRIPT"]:
+            summary_excel_path = self._generate_excel_summary(batch_completed_dir, completed_items, batch.download_mode)
+            if summary_excel_path and summary_excel_path.exists():
+                files_to_zip.add(summary_excel_path)
         
-        zip_name = f"hasil_download_{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}.zip"
+        prefix = "hasil_script" if (batch.download_mode or "").upper() == "SCRIPT" else "hasil_download"
+        zip_name = f"{prefix}_{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}.zip"
         zip_path = settings.COMPLETED_DIR / zip_name
         
         if ZipManager.create_zip(zip_path, list(files_to_zip)):
@@ -193,7 +195,11 @@ class BatchManager:
             ws = wb.active
             ws.title = "Rekap Download & Transkrip"
             
-            headers = ["No", "Platform", "URL Sumber", "Judul Video", "File Video", "File Audio", "Transkrip Teks"]
+            is_script_only = (download_mode or "").upper() == "SCRIPT"
+            if is_script_only:
+                headers = ["No", "Platform", "URL Sumber", "Judul Video", "File Script", "Transkrip Teks"]
+            else:
+                headers = ["No", "Platform", "URL Sumber", "Judul Video", "File Video", "File Audio", "Transkrip Teks"]
             ws.append(headers)
             
             # Styling header
@@ -216,18 +222,31 @@ class BatchManager:
             for idx, item in enumerate(items, start=1):
                 video_name = Path(item.video_path).name if item.video_path else "-"
                 audio_name = Path(item.audio_path).name if item.audio_path else "-"
+                script_name = Path(item.transcript_path).name if item.transcript_path else "-"
                 transcript = item.transcript_text or "-"
                 platform_label = getattr(item, "platform", "TIKTOK") or "TIKTOK"
                 
-                row_data = [
-                    idx,
-                    platform_label,
-                    item.source_url,
-                    item.video_title or "-",
-                    video_name,
-                    audio_name,
-                    transcript
-                ]
+                if is_script_only:
+                    row_data = [
+                        idx,
+                        platform_label,
+                        item.source_url,
+                        item.video_title or "-",
+                        script_name,
+                        transcript
+                    ]
+                    wrap_cols = [4, 6]
+                else:
+                    row_data = [
+                        idx,
+                        platform_label,
+                        item.source_url,
+                        item.video_title or "-",
+                        video_name,
+                        audio_name,
+                        transcript
+                    ]
+                    wrap_cols = [4, 7]
                 ws.append(row_data)
                 
                 # Style row
@@ -235,10 +254,13 @@ class BatchManager:
                 for col_num in range(1, len(row_data) + 1):
                     c = ws.cell(row=row_idx, column=col_num)
                     c.border = thin_border
-                    c.alignment = Alignment(vertical="top", wrap_text=(col_num in [4, 7]))
+                    c.alignment = Alignment(vertical="top", wrap_text=(col_num in wrap_cols))
 
             # Set column widths
-            col_widths = {1: 6, 2: 12, 3: 35, 4: 35, 5: 20, 6: 20, 7: 60}
+            if is_script_only:
+                col_widths = {1: 6, 2: 12, 3: 35, 4: 35, 5: 22, 6: 65}
+            else:
+                col_widths = {1: 6, 2: 12, 3: 35, 4: 35, 5: 20, 6: 20, 7: 60}
             for col_idx, width in col_widths.items():
                 col_letter = openpyxl.utils.get_column_letter(col_idx)
                 ws.column_dimensions[col_letter].width = width

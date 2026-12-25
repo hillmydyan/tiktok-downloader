@@ -1,14 +1,35 @@
+import asyncio
+import random
 import httpx
 import re
 import json
+from typing import Optional
 from app.utils.logger import logger
 
 class ShopeeResolver:
     HEADERS = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
         "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7",
     }
+
+    _client: Optional[httpx.AsyncClient] = None
+    _client_loop = None
+
+    @classmethod
+    def _get_client(cls) -> httpx.AsyncClient:
+        current_loop = asyncio.get_running_loop()
+        if cls._client is None or cls._client.is_closed or cls._client_loop is not current_loop:
+            limits = httpx.Limits(max_connections=15, max_keepalive_connections=5)
+            transport = httpx.AsyncHTTPTransport(local_address="0.0.0.0", retries=2, limits=limits)
+            cls._client = httpx.AsyncClient(
+                transport=transport,
+                follow_redirects=True,
+                headers=cls.HEADERS,
+                timeout=20.0,
+            )
+            cls._client_loop = current_loop
+        return cls._client
 
     @classmethod
     async def resolve_full(cls, url: str) -> dict:
@@ -28,11 +49,20 @@ class ShopeeResolver:
                     "title": "Direct Shopee Video Link"
                 }
 
-            transport = httpx.AsyncHTTPTransport(local_address="0.0.0.0", retries=2)
-            async with httpx.AsyncClient(transport=transport, follow_redirects=True, headers=cls.HEADERS, timeout=20.0) as client:
-                response = await client.get(url)
-                response.raise_for_status()
-                html = response.text
+            client = cls._get_client()
+            html = ""
+            max_attempts = 3
+            for attempt in range(1, max_attempts + 1):
+                try:
+                    response = await client.get(url)
+                    response.raise_for_status()
+                    html = response.text
+                    break
+                except Exception as req_err:
+                    if attempt < max_attempts:
+                        await asyncio.sleep(1.0 * attempt + random.uniform(0.3, 1.0))
+                        continue
+                    raise req_err
 
             # 1. Cari data di __NEXT_DATA__
             next_data_match = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', html, re.DOTALL)
