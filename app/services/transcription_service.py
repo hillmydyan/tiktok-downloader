@@ -177,10 +177,8 @@ class TranscriptionService:
         return url
 
     @classmethod
-    async def fetch_nine_router_models(cls, api_key: str, base_url: Optional[str] = None) -> Tuple[bool, List[str], str]:
     async def fetch_nine_router_models(cls, api_key: str, base_url: Optional[str] = None, force_refresh: bool = False) -> Tuple[bool, List[str], str]:
         """
-        Mengambil daftar model yang aktif di 9Router melalui GET /v1/models.
         Mengambil daftar model yang aktif di 9Router melalui GET /v1/models (dengan cache 5 menit).
         Mengembalikan (ok, list_model_ids, message).
         """
@@ -196,31 +194,9 @@ class TranscriptionService:
                 return True, list(cached[1]), cached[2]
 
         models_endpoint = f"{norm_url}/models"
-        transport = httpx.AsyncHTTPTransport(local_address="0.0.0.0", retries=1)
         last_err = "Tidak dapat terhubung ke 9Router."
         client = cls._get_client()
 
-        async with httpx.AsyncClient(transport=transport, timeout=15.0) as client:
-            for key in keys:
-                headers = {"Authorization": f"Bearer {key}"}
-                try:
-                    resp = await client.get(models_endpoint, headers=headers)
-                    if resp.status_code == 200:
-                        data = resp.json()
-                        raw_list = data.get("data", []) if isinstance(data, dict) else []
-                        model_ids = [m.get("id") for m in raw_list if isinstance(m, dict) and m.get("id")]
-                        return True, model_ids, f"Terhubung ke 9Router ({norm_url}) — {len(model_ids)} model tersedia."
-                    elif resp.status_code in (401, 403):
-                        err_msg = ""
-                        try:
-                            err_msg = resp.json().get("error", {}).get("message", "")
-                        except Exception:
-                            err_msg = resp.text[:120]
-                        return False, [], f"API Key 9Router ditolak ({resp.status_code}): {err_msg or 'Unauthorized'}"
-                    else:
-                        last_err = f"Respon 9Router ({resp.status_code}): {resp.text[:120]}"
-                except Exception as e:
-                    last_err = f"Gagal koneksi ke {norm_url} ({type(e).__name__}: {e})"
         for key in keys:
             headers = {"Authorization": f"Bearer {key}"}
             try:
@@ -318,7 +294,6 @@ class TranscriptionService:
 
         active_provider = SettingsService.resolve_active_provider(api_key=keys[0], provider=provider)
         if active_provider == "9ROUTER":
-            ok, models, msg = await cls.fetch_nine_router_models(api_key, base_url=base_url)
             ok, models, msg = await cls.fetch_nine_router_models(api_key, base_url=base_url, force_refresh=True)
             if ok:
                 return True, msg
